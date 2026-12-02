@@ -3504,6 +3504,8 @@ SkyPilot determines which fields are available.
     passes the derived credential to Vast while creating the instance, before
     the runtime image is pulled. The reserved credential variables are used
     only for provisioning and are not injected into task setup or run commands.
+    Vast credentials containing shell metacharacters are quoted before being
+    sent to the provider; whitespace in these values is not supported.
 
 .. dropdown:: Supported parameters
 

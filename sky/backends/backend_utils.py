@@ -1179,8 +1179,11 @@ def _refuse_loosening_kubeconfig_upload(
     """
     if not clouds.Kubernetes.uploads_kubeconfig(excluded_clouds):
         return
-    _, server_excluded, _ = _credential_upload_identity(
-        cloud, region, cluster_name, to_provision, server_only=True)
+    _, server_excluded, _ = _credential_upload_identity(cloud,
+                                                        region,
+                                                        cluster_name,
+                                                        to_provision,
+                                                        server_only=True)
     if (clouds.Kubernetes.uploads_kubeconfig(server_excluded) or
             permission.caller_is_admin()):
         return
@@ -1281,8 +1284,11 @@ def write_cluster_config(
 
     assert cluster_name is not None
     remote_identity, excluded_clouds, credential_remote_identity = (
-        _credential_upload_identity(
-        cloud, region, cluster_name, to_provision, server_only=False))
+        _credential_upload_identity(cloud,
+                                    region,
+                                    cluster_name,
+                                    to_provision,
+                                    server_only=False))
     _refuse_loosening_kubeconfig_upload(cloud, region, cluster_name,
                                         to_provision, excluded_clouds)
     config_dict['teardown_execution_strategy'] = (
@@ -3576,6 +3582,26 @@ def _update_cluster_status(
     # provider.
     cloud = handle.launched_resources.cloud
 
+    # A running Vast container can expose SSH before SkyPilot setup completes.
+    # Recover the endpoint only for a handle that already had SSH set up.
+    if (all_nodes_up and isinstance(cloud, clouds.Vast) and
+            handle.provision_runtime_metadata.ssh_available and
+        (handle.cached_external_ips is None or
+         handle.cached_external_ssh_ports is None)):
+        try:
+            vast_cluster_info = _query_cluster_info_via_cloud_api(handle)
+            head = vast_cluster_info.get_head_instance()
+            if (vast_cluster_info.num_instances == handle.launched_nodes and
+                    head is not None and head.external_ip and
+                    isinstance(head.ssh_port, int) and
+                    0 < head.ssh_port <= 65535):
+                handle.update_cluster_ips(cluster_info=vast_cluster_info)
+                handle.update_ssh_ports()
+        except exceptions.FetchClusterInfoError:
+            logger.debug(
+                'Could not restore SSH endpoint for Vast cluster '
+                '%r.', cluster_name)
+
     # Skip Ray health check for clouds that don't use Ray (e.g. Slurm)
     # or when the provisioner reports no Ray runtime.
     # TODO(kevin): migrate cloud.uses_ray() -> ProvisionRuntimeMetadata, i.e.
@@ -3602,13 +3628,15 @@ def _update_cluster_status(
     # head_ip on purpose (see global_user_state.remove_cluster), so a
     # stopped-then-manually-restarted cluster also has head_ip=None here;
     # gating it on head_ip would skip the probe and drop that hint.
-    handle_has_cached_ips = handle.head_ip is not None
-    if all_nodes_up and not should_check_ray and not handle_has_cached_ips:
-        ray_status_details = ('no cached IPs on the cluster handle; the '
-                              'last launch was likely interrupted before '
-                              'the SkyPilot runtime was set up')
+    # Vast's gateway requires both a host and a port to identify the container.
+    has_cached_endpoint = (handle.head_ip is not None and
+                           (not isinstance(cloud, clouds.Vast) or
+                            handle.head_ssh_port is not None))
+    if all_nodes_up and not should_check_ray and not has_cached_endpoint:
+        ray_status_details = ('incomplete cached SSH endpoint; the last launch '
+                              'may have stopped before SkyPilot runtime setup')
     if (all_nodes_up and (run_ray_status_to_check_ray_cluster_healthy()
-                          if should_check_ray else handle_has_cached_ips) and
+                          if should_check_ray else has_cached_endpoint) and
             not external_cluster_failures):
         # NOTE: all_nodes_up calculation is fast due to calling cloud CLI;
         # run_ray_status_to_check_all_nodes_up() is slow due to calling `ray get

@@ -306,6 +306,21 @@ def test_run_instances_rejects_whitespace_registry_credentials_before_wait(
     wait_for_pending_instances.assert_not_called()
 
 
+def test_build_docker_login_args_quotes_shell_metacharacters():
+    """Preserve registry credentials containing shell metacharacters."""
+    login_config = vast_instance.docker_utils.DockerLoginConfig(
+        username='robot$project+pull',
+        password='token$with&metacharacters',
+        server='registry.example.com',
+    )
+
+    login_args = vast_instance._build_docker_login_args(login_config)
+
+    assert login_args == (
+        "-u 'robot$project+pull' -p 'token$with&metacharacters' "
+        'registry.example.com')
+
+
 def test_run_instances_passes_generated_registry_login_to_vast(monkeypatch):
     configuration = _provision_config()
     configuration.node_config['ImageId'] = 'team/image:latest'

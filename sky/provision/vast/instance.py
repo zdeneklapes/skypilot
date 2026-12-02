@@ -1,5 +1,6 @@
 """Vast instance provisioning."""
 from pathlib import Path
+import shlex
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -300,8 +301,9 @@ def _build_docker_login_args(
         raise ValueError(
             'Vast Docker registry credentials must be non-empty and must not '
             'contain whitespace.')
-    return (f'-u {login_config.username} -p {login_config.password} '
-            f'{login_config.server}')
+    return (f'-u {shlex.quote(login_config.username)} '
+            f'-p {shlex.quote(login_config.password)} '
+            f'{shlex.quote(login_config.server)}')
 
 
 def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
@@ -505,7 +507,7 @@ def action_instances(
     del provider_config  # unused
     instances = _filter_instances(cluster_name_on_cloud, None)
     for inst_id, inst in instances.items():
-        logger.debug(f'Instance {fn} {inst_id}: {inst}')
+        logger.debug('Instance %s %s.', fn, inst_id)
         if worker_only and inst['name'].endswith('-head'):
             continue
         try:
