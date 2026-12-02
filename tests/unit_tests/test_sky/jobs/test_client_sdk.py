@@ -6,8 +6,8 @@ import pytest
 from sky.jobs import constants as managed_job_constants
 from sky.jobs.client import sdk as jobs_sdk
 from sky.jobs.client import sdk_async as jobs_sdk_async
-from sky.server import constants as server_constants
 from sky.schemas.api import responses
+from sky.server import constants as server_constants
 
 
 def _unwrap(fn):
@@ -84,6 +84,8 @@ def test_queue_v2_sends_exit_codes_to_supported_servers():
         refresh=False,
         fields=['job_id', 'exit_codes'])
     assert body['fields'] == ['job_id', 'exit_codes']
+
+
 def test_queue_v2_sends_include_tree():
     body = _call_raw_queue_v2(refresh=False, job_ids=[7], include_tree=True)
     assert body['job_ids'] == [7]

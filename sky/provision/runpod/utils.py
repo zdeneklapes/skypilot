@@ -6,6 +6,7 @@ still go through the GraphQL API (``sky.provision.runpod.api``).
 """
 
 import base64
+import shlex
 from typing import Any, Dict, List, Optional, Tuple
 
 from sky import sky_logging
@@ -16,6 +17,7 @@ from sky.provision.runpod.api import commands as runpod_commands
 from sky.utils import resources_utils
 
 logger = sky_logging.init_logger(__name__)
+
 
 def _construct_docker_login_template_name(cluster_name: str) -> str:
     """Constructs the registry auth template name."""
@@ -227,7 +229,8 @@ def launch(
         raise ValueError('RunPod does not support spot CPU instances.')
     zone_ids = zone.split(',') if zone else []
     if not zone_ids and region:
-        from sky.catalog.data_fetchers import fetch_runpod  # pylint: disable=import-outside-toplevel
+        # pylint: disable-next=import-outside-toplevel
+        from sky.catalog.data_fetchers import fetch_runpod
         zone_ids = fetch_runpod.get_launchable_region_zones().get(region, [])
         if not zone_ids:
             raise ValueError(f'No RunPod data centers in region {region!r}.')
@@ -240,11 +243,14 @@ def launch(
                              'expected SECURE or COMMUNITY.')
         if zone_ids:
             available = runpod.get_live_gpu_data_center_ids(
-                gpu_type, gpu_quantity, cloud_type, [region] if region else None,
+                gpu_type,
+                gpu_quantity,
+                cloud_type, [region] if region else None,
                 force_refresh=True)
             if available is not None:
-                zone_ids = [zone_id for zone_id in zone_ids
-                            if zone_id in available]
+                zone_ids = [
+                    zone_id for zone_id in zone_ids if zone_id in available
+                ]
                 if not zone_ids:
                     raise RuntimeError(
                         f'No {gpu_type} capacity currently reported in '
@@ -256,12 +262,11 @@ def launch(
 
     if preemptible:
         runpod.ensure_api_key_configured()
-        docker_args = f"bash -c '{bootstrap_cmd}'"
+        docker_args = f'bash -c {shlex.quote(bootstrap_cmd)}'
         spot_options: Dict[str, Any] = {}
         if network_tier is resources_utils.NetworkTier.BEST:
             bandwidth = (
-                provision_constants.MARKETPLACE_BEST_NETWORK_MIN_BANDWIDTH_MBPS
-            )
+                provision_constants.MARKETPLACE_BEST_NETWORK_MIN_BANDWIDTH_MBPS)
             spot_options.update(min_download=bandwidth, min_upload=bandwidth)
         new_instance = runpod_commands.create_spot_pod(
             name=name,

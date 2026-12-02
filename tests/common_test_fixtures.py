@@ -20,8 +20,8 @@ import sky
 from sky import global_user_state
 from sky import sky_logging
 from sky import skypilot_config
-from sky.adaptors import vast as vast_adaptor
 from sky.adaptors import kubernetes as kubernetes_adaptor
+from sky.adaptors import vast as vast_adaptor
 from sky.backends.cloud_vm_ray_backend import CloudVmRayBackend
 from sky.catalog import vsphere_catalog
 from sky.provision import common as provision_common

@@ -9,8 +9,8 @@ Concepts:
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import contextlib
+import dataclasses
 import enum
 import functools
 import json
@@ -93,9 +93,7 @@ _UNIQUE_CONSTRAINT_FAILED_ERROR_MSGS = [
 
 _AUTODOWN_LAST_ERROR_MAX_LENGTH = 1024
 
-
 AutodownIntentState = status_lib.AutodownIntentState
-
 
 _IMMEDIATE_AUTODOWN_INTENT_STATES = (
     AutodownIntentState.PREPARING,
@@ -122,7 +120,6 @@ class AutodownIntent:
     last_error: Optional[str]
     created_at: int
     updated_at: int
-
 
 
 class ClusterEventType(enum.Enum):
@@ -433,6 +430,7 @@ def _overwrite_guard(user: models.User, allow_rename: bool,
     # login` saves it), so it may rename only rows no login created.
     return sqlalchemy.or_(same_name, user_table.c.type.is_(None),
                           user_table.c.type == models.UserType.SYSTEM.value)
+
 
 _AUTODOWN_INTENT_IN_QUERY_CHUNK_SIZE = 500
 
