@@ -340,9 +340,7 @@ class ContextualEnviron(MutableMapping[str, str]):
             self._environ.__delitem__(key)
 
     def __repr__(self) -> str:
-        # Adapted from os._Environ.__repr__
-        formatted_items = ', '.join(
-            f'{key!r}: {value!r}' for key, value in self.items())
+        formatted_items = ', '.join(f'{key!r}: \'<redacted>\'' for key in self)
         return f'ctx_environ({{{formatted_items}}})'
 
     def copy(self) -> Dict[str, str]:

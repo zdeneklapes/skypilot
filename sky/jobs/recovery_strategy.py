@@ -1470,8 +1470,8 @@ class StrategyExecutor:
                                             os.environ.pop(env_var, None))
                                         logger.debug('Cleared env var: '
                                                      f'{env_var}')
-                                    logger.debug('Env vars for api_start: '
-                                                 f'{os.environ}')
+                                    logger.debug(
+                                        'Environment prepared for api_start.')
                                     if server_common.is_running_in_api_server():
                                         # Running inside the API server
                                         # (consolidation mode): the server is
@@ -1495,8 +1495,8 @@ class StrategyExecutor:
                                     for env_var, value in (
                                             vars_to_restore.items()):
                                         if value is not None:
-                                            logger.debug('Restored env var: '
-                                                         f'{env_var}: {value}')
+                                            logger.debug(
+                                                'Restored env var: %s', env_var)
                                             os.environ[env_var] = value
 
                                 # A launch request left live by a previous

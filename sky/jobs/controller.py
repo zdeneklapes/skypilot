@@ -4272,8 +4272,7 @@ class ControllerManager:
                     for key, value in env_vars.items():
                         if value is not None:
                             ctx.override_envs({key: value})
-                            logger.debug('Set environment variable: %s=%s', key,
-                                         value)
+                            logger.debug('Set environment variable: %s', key)
 
                     # Restore config file if needed
                     await asyncio.to_thread(

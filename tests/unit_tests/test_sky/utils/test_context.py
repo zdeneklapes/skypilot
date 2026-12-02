@@ -150,6 +150,19 @@ def test_contextual_environ_methods(ctx):
     assert base_environ['NEW_DEFAULT'] == 'default_value'
 
 
+def test_contextual_environ_repr_redacts_values(ctx):
+    """Prevent environment secrets from leaking through diagnostics."""
+    env = context.ContextualEnviron({'DATABASE_URL': 'database-secret'})
+    ctx.override_envs({'API_TOKEN': 'token-secret'})
+
+    representation = repr(env)
+
+    assert 'DATABASE_URL' in representation
+    assert 'API_TOKEN' in representation
+    assert 'database-secret' not in representation
+    assert 'token-secret' not in representation
+
+
 def test_contextual_environ_subprocess(ctx):
     """Test ContextualEnviron behavior with subprocesses."""
     import subprocess
