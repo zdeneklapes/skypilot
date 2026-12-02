@@ -23,6 +23,7 @@ def test_vast_root_runtime_setup(tmp_path, systemd_running, patch_installed):
         create_instance_kwargs={},
         credentials={},
         docker_login_config=None,
+        max_hourly_cost=None,
         initial_setup_commands=['sudo true;'],
         ssh_max_sessions_config=constants.SET_SSH_MAX_SESSIONS_CONFIG_CMD)
     command, = yaml.safe_load(rendered)['setup_commands']

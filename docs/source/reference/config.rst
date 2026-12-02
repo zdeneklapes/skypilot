@@ -3426,6 +3426,13 @@ Vast accelerator aliases first use an exact match. Otherwise SkyPilot accepts
 only an unambiguous case-insensitive match after removing spaces and
 underscores, so similarly named GPUs remain distinct.
 
+GB10 rentals require a Linux ARM64 image with access to the NVIDIA CUDA driver.
+Vast can report zero or omit per-device memory on a GB10 contract. SkyPilot
+still verifies the GPU model and count on the contract and applies the memory
+requirement to the marketplace offer. Before starting Ray, it checks the
+running container's architecture and verifies the CUDA device model, count,
+and total memory against the selected instance type.
+
 .. _config-yaml-vast-datacenter-only:
 
 ``vast.datacenter_only``
@@ -3468,16 +3475,18 @@ Default: ``false``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Maximum total seconds SkyPilot waits for a Vast request to finish provisioning
-and report every requested instance as ``RUNNING`` with an SSH port. The
+and report every requested instance as ``RUNNING`` with an SSH endpoint. The
 deadline includes waiting for a previously requested node with the same cluster
-name. ``NULL``, ``CREATED``, ``RESTARTING``, ``REBOOTING``, and ``LOADING``
-remain pending until this deadline; ``EXITED``, ``STOPPED``, ``FROZEN``,
-``UNKNOWN``, and ``OFFLINE`` fail immediately.
+name. If a new rental has yet to move past ``NULL`` halfway through the
+remaining time, SkyPilot can try a replacement. Rentals that have begun
+starting can use the full timeout, including time spent loading an image.
+``EXITED``, ``STOPPED``, ``FROZEN``, ``UNKNOWN``, and ``OFFLINE`` fail
+immediately.
 
-For a new instance, SkyPilot collects redacted debug diagnostics, destroys the
-failed contract, and makes one replacement attempt on a different Vast machine
-when time remains. If that is not possible, the typed provisioning error allows
-normal SkyPilot cloud failover to continue.
+SkyPilot logs changes in the Vast status, provider message, and SSH endpoint
+availability. It destroys the failed contract and makes one replacement attempt
+on a different Vast machine when it can identify the failed machine and confirm
+cleanup. If that is not possible, normal SkyPilot cloud failover can continue.
 
 Default: ``1800`` (30 minutes)
 

@@ -4,6 +4,8 @@ import shlex
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import requests
+
 from sky import exceptions
 from sky import sky_logging
 from sky.provision import common
@@ -82,26 +84,46 @@ def _validate_existing_gpus(instances: Dict[str, Any],
     )
 
 
-def _format_instance_details(instances: Dict[str, Any]) -> str:
+def _format_instance_details(instances: Dict[str, Any],
+                             sensitive_values: List[str]) -> str:
     """Return safe, user-facing Vast status metadata for a failure."""
     details = []
     for instance_id, instance in instances.items():
-        status_msg = instance.get('status_msg')
+        status_msg = utils.redact_log_output(
+            str(instance.get('status_msg') or ''), sensitive_values)[:300]
         details.append(
             f'id={instance_id}, machine_id={instance.get("machine_id")}, '
             f'status={instance.get("status")}, '
             f'status_msg={status_msg!r}, '
-            f'ssh_host={instance.get("ssh_host")}, '
-            f'ssh_port={instance.get("ssh_port")}')
+            f'ssh_host_reported={bool(instance.get("ssh_host"))}, '
+            f'ssh_port_reported={bool(instance.get("ssh_port"))}')
     return '; '.join(details)
 
 
+def _ssh_endpoint(instance: Dict[str, Any]) -> Optional[Tuple[str, int]]:
+    """Prefer the reported SSH gateway, then a direct SSH port mapping."""
+    ssh_port = instance.get('ssh_port')
+    ports = instance.get('ports')
+    mappings = ports.get('22/tcp') if isinstance(ports, dict) else None
+    direct_port = None
+    if isinstance(mappings, list) and mappings and isinstance(
+            mappings[0], dict):
+        direct_port = mappings[0].get('HostPort')
+    for host, raw_port in ((instance.get('ssh_host'), ssh_port),
+                           (instance.get('public_ipaddr'), direct_port)):
+        port = str(raw_port)
+        if (isinstance(host, str) and host.strip() and port.isdecimal() and
+                0 < int(port) <= 65535):
+            return host.strip(), int(port)
+    return None
+
+
 def _provisioning_error(
-        reason: str, instances: Dict[str, Any],
-        created_instance_ids: List[str]) -> exceptions.VastProvisioningError:
+        reason: str, instances: Dict[str, Any], created_instance_ids: List[str],
+        sensitive_values: List[str]) -> exceptions.VastProvisioningError:
     return exceptions.VastProvisioningError(
         f'Vast instance provisioning {reason}: '
-        f'{_format_instance_details(instances)}.',
+        f'{_format_instance_details(instances, sensitive_values)}.',
         instance_ids=created_instance_ids,
     )
 
@@ -111,7 +133,10 @@ def _wait_for_instances_ready(
         expected_count: int,
         deadline: float,
         created_instance_ids: List[str],
-        resumed_instance_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+        resumed_instance_ids: Optional[List[str]] = None,
+        sensitive_values: Optional[List[str]] = None,
+        retired_instance_ids: Optional[Set[str]] = None,
+        startup_deadline: Optional[float] = None) -> Dict[str, Any]:
     """Wait until every requested Vast instance is running and SSH-ready.
 
     Vast reports ``NULL`` while a contract is being created and ``LOADING``
@@ -122,8 +147,36 @@ def _wait_for_instances_ready(
     """
     resumed_instance_id_set: Set[str] = set(resumed_instance_ids or [])
     resumable_statuses = frozenset(('EXITED', 'STOPPED', 'FROZEN'))
+    sensitive_values = sensitive_values or []
+    retired_instance_ids = retired_instance_ids or set()
+    last_details = None
+    startup_seen = False
+    instances: Dict[str, Any] = {}
     while True:
-        instances = _filter_instances(cluster_name_on_cloud, None)
+        try:
+            instances = {
+                instance_id: instance
+                for instance_id, instance in _filter_instances(
+                    cluster_name_on_cloud, None).items()
+                if instance_id not in retired_instance_ids
+            }
+        except requests.RequestException as exc:
+            status_code = (None if exc.response is None else
+                           exc.response.status_code)
+            if (status_code is not None and status_code != 429 and
+                    status_code < 500):
+                raise _provisioning_error(
+                    f'could not read Vast status (HTTP {status_code})',
+                    instances, created_instance_ids, sensitive_values) from None
+            logger.warning('Temporary error reading Vast status: %s',
+                           utils.redact_log_output(str(exc), sensitive_values))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _provisioning_error('timed out reading Vast status',
+                                          instances, created_instance_ids,
+                                          sensitive_values) from None
+            time.sleep(min(POLL_INTERVAL, remaining))
+            continue
         failed_instances = {
             instance_id: instance
             for instance_id, instance in instances.items()
@@ -133,29 +186,45 @@ def _wait_for_instances_ready(
         }
         if failed_instances:
             raise _provisioning_error('failed', failed_instances,
-                                      created_instance_ids)
+                                      created_instance_ids, sensitive_values)
 
         ready_instances = {
             instance_id: instance
             for instance_id, instance in instances.items()
             if (instance['status'] == 'RUNNING' and
-                instance.get('ssh_port') is not None)
+                _ssh_endpoint(instance) is not None)
         }
-        logger.info('Waiting for Vast instances to be ready: '
-                    f'({len(ready_instances)}/{expected_count}).')
+        details = _format_instance_details(instances, sensitive_values)
+        if details != last_details:
+            logger.info('Vast instances ready: (%s/%s). %s',
+                        len(ready_instances), expected_count, details)
+            last_details = details
         if len(ready_instances) >= expected_count:
             return ready_instances
 
         now = time.monotonic()
+        startup_seen = startup_seen or any(
+            instances.get(instance_id, {}).get('status', 'NULL') != 'NULL'
+            for instance_id in created_instance_ids)
+        if (startup_deadline is not None and not startup_seen and
+                now >= startup_deadline):
+            raise _provisioning_error('timed out waiting for startup',
+                                      instances, created_instance_ids,
+                                      sensitive_values)
         if now >= deadline:
             raise _provisioning_error(
                 'timed out waiting for RUNNING with '
-                'an SSH port', instances, created_instance_ids)
-        time.sleep(min(POLL_INTERVAL, deadline - now))
+                'an SSH endpoint', instances, created_instance_ids,
+                sensitive_values)
+        next_deadline = (startup_deadline if startup_deadline is not None and
+                         not startup_seen else deadline)
+        time.sleep(min(POLL_INTERVAL, next_deadline - now))
 
 
-def _wait_for_no_pending_instances(cluster_name_on_cloud: str,
-                                   deadline: float) -> Dict[str, Any]:
+def _wait_for_no_pending_instances(
+        cluster_name_on_cloud: str,
+        deadline: float,
+        sensitive_values: Optional[List[str]] = None) -> Dict[str, Any]:
     """Do not launch duplicate nodes while an earlier request is pending."""
     while True:
         instances = _filter_instances(cluster_name_on_cloud, None)
@@ -165,7 +234,8 @@ def _wait_for_no_pending_instances(cluster_name_on_cloud: str,
             if instance['status'] in ('UNKNOWN', 'OFFLINE')
         }
         if host_failures:
-            raise _provisioning_error('failed', host_failures, [])
+            raise _provisioning_error('failed', host_failures, [],
+                                      sensitive_values or [])
 
         pending_instances = {
             instance_id: instance
@@ -179,7 +249,8 @@ def _wait_for_no_pending_instances(cluster_name_on_cloud: str,
         if now >= deadline:
             raise _provisioning_error(
                 'timed out waiting for a previous '
-                'request to finish', pending_instances, [])
+                'request to finish', pending_instances, [], sensitive_values or
+                [])
         logger.info(f'Waiting for {len(pending_instances)} existing Vast '
                     'instances to finish provisioning.')
         time.sleep(min(POLL_INTERVAL, deadline - now))
@@ -204,7 +275,8 @@ def _log_instance_diagnostics(instance_ids: List[str],
 
 
 def _cleanup_failed_instances(
-        instance_ids: List[str]) -> Tuple[List[Any], bool]:
+        instance_ids: List[str],
+        sensitive_values: List[str]) -> Tuple[List[Any], bool]:
     """Destroy only nodes from this attempt and retain their machine IDs.
 
     A replacement is safe only after this cleanup succeeds; otherwise a retry
@@ -213,9 +285,10 @@ def _cleanup_failed_instances(
     try:
         instances = utils.list_instances()
     except Exception as exc:  # pylint: disable=broad-except
+        safe_error = utils.redact_log_output(str(exc), sensitive_values)
         logger.warning('Could not inspect failed Vast instances before '
-                       f'cleanup: {exc}')
-        return [], False
+                       f'cleanup: {safe_error}')
+        instances = {}
 
     machine_ids: List[Any] = []
     for instance_id in instance_ids:
@@ -229,8 +302,9 @@ def _cleanup_failed_instances(
             utils.remove(str(instance_id))
         except Exception as exc:  # pylint: disable=broad-except
             cleanup_succeeded = False
+            safe_error = utils.redact_log_output(str(exc), sensitive_values)
             logger.warning(f'Failed to destroy Vast instance {instance_id}: '
-                           f'{exc}')
+                           f'{safe_error}')
     return machine_ids, cleanup_succeeded
 
 
@@ -348,7 +422,8 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
 
     sensitive_values = _get_sensitive_values(create_instance_kwargs, login_args,
                                              login_config)
-    instances = _wait_for_no_pending_instances(cluster_name_on_cloud, deadline)
+    instances = _wait_for_no_pending_instances(cluster_name_on_cloud, deadline,
+                                               sensitive_values)
     _validate_existing_gpus(instances, config.node_config['InstanceType'])
 
     running_instances = status_filter(instances, ['RUNNING'])
@@ -418,52 +493,66 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
             sanitized_exc = _sanitize_launch_exception(exc, sensitive_values)
             logger.warning('Vast instance launch failed: %s', sanitized_exc)
             if created_instance_ids:
-                _cleanup_failed_instances(created_instance_ids)
+                _cleanup_failed_instances(created_instance_ids,
+                                          sensitive_values)
             raise sanitized_exc from None
         return created_instance_ids
 
     created_instance_ids = _launch_missing_instances(to_start_count,
                                                      head_instance_id, [])
     excluded_machine_ids: List[Any] = []
+    retired_instance_ids: Set[str] = set()
     replacement_attempts_remaining = 1
 
     while True:
+        startup_deadline = None
+        if created_instance_ids and replacement_attempts_remaining:
+            # Reserve a retry for rentals that never move past NULL.
+            startup_deadline = (time.monotonic() + deadline) / 2
         try:
-            _wait_for_instances_ready(cluster_name_on_cloud,
-                                      expected_count=config.count,
-                                      deadline=deadline,
-                                      created_instance_ids=created_instance_ids,
-                                      resumed_instance_ids=resumed_instance_ids)
+            ready_instances = _wait_for_instances_ready(
+                cluster_name_on_cloud,
+                expected_count=config.count,
+                deadline=deadline,
+                created_instance_ids=created_instance_ids,
+                resumed_instance_ids=resumed_instance_ids,
+                sensitive_values=sensitive_values,
+                retired_instance_ids=retired_instance_ids,
+                startup_deadline=startup_deadline)
             break
-        except exceptions.VastProvisioningError:
+        except exceptions.VastProvisioningError as exc:
             if not created_instance_ids:
                 raise
 
-            _log_instance_diagnostics(created_instance_ids, sensitive_values)
+            logger.warning('%s', exc)
+            # Fetching provider log tails can block while Vast prepares them.
+            # Preserve time for a replacement on the first failure.
+            if not replacement_attempts_remaining:
+                _log_instance_diagnostics(created_instance_ids,
+                                          sensitive_values)
             failed_machine_ids, cleanup_succeeded = _cleanup_failed_instances(
-                created_instance_ids)
+                created_instance_ids, sensitive_values)
             if not cleanup_succeeded:
                 logger.warning('Will not retry Vast provisioning because '
                                'cleanup of the failed instance did not '
                                'complete.')
+                raise
+            if len(failed_machine_ids) != len(created_instance_ids):
+                logger.warning('Will not retry Vast provisioning because the '
+                               'failed machine could not be identified.')
                 raise
             if replacement_attempts_remaining == 0 or time.monotonic(
             ) >= deadline:
                 raise
 
             excluded_machine_ids.extend(failed_machine_ids)
+            retired_instance_ids.update(created_instance_ids)
             replacement_attempts_remaining -= 1
-            existing_running_instances = _filter_instances(
-                cluster_name_on_cloud, ['RUNNING'])
-            replacement_head_instance_id = _get_head_instance_id(
-                existing_running_instances)
             logger.info('Retrying Vast provisioning on a different machine.')
             created_instance_ids = _launch_missing_instances(
-                to_start_count, replacement_head_instance_id,
-                excluded_machine_ids)
+                to_start_count, head_instance_id, excluded_machine_ids)
 
-    head_instance_id = _get_head_instance_id(
-        _filter_instances(cluster_name_on_cloud, ['RUNNING'], head_only=True))
+    head_instance_id = _get_head_instance_id(ready_instances)
     assert head_instance_id is not None, 'head_instance_id should not be None'
     return common.ProvisionRecord(provider_name='vast',
                                   cluster_name=cluster_name_on_cloud,
@@ -529,20 +618,14 @@ def get_cluster_info(
     instances: Dict[str, List[common.InstanceInfo]] = {}
     head_instance_id = None
     for instance_id, instance_info in running_instances.items():
-        # Vast.ai routes SSH through a gateway (ssh_host, e.g. ssh3.vast.ai).
-        # Using public_ipaddr directly causes SSH timeouts because direct
-        # access is blocked; the gateway is the only reachable path.
-        # ssh_port is always set; ports['22/tcp'] may be None in newer API.
-        ssh_host = (instance_info.get('ssh_host') or
-                    instance_info.get('public_ipaddr', ''))
-        ports_dict = instance_info.get('ports') or {}
-        tcp22 = ports_dict.get('22/tcp') or []
-        ssh_port = (int(tcp22[0]['HostPort'])
-                    if tcp22 else instance_info.get('ssh_port'))
+        endpoint = _ssh_endpoint(instance_info)
+        if endpoint is None:
+            continue
+        ssh_host, ssh_port = endpoint
         instances[instance_id] = [
             common.InstanceInfo(
                 instance_id=instance_id,
-                internal_ip=instance_info['local_ipaddrs'].strip(),
+                internal_ip=(instance_info.get('local_ipaddrs') or '').strip(),
                 external_ip=ssh_host,
                 ssh_port=ssh_port,
                 tags={},

@@ -6,6 +6,7 @@ import traceback
 from unittest import mock
 
 import pytest
+import requests
 
 from sky import exceptions
 from sky.provision import common
@@ -17,6 +18,7 @@ from sky.utils import status_lib
 from sky.utils import yaml_utils
 
 _A100_INSTANCE_TYPE = 'vastv2-1x-A100-81920-4-8192'
+_GB10_INSTANCE_TYPE = 'vastv2-1x-GB10-121856-20-124608'
 
 
 def _instance(instance_id: str,
@@ -32,6 +34,7 @@ def _instance(instance_id: str,
         'id': instance_id,
         'name': name,
         'status': status,
+        'ssh_host': 'ssh1.vast.ai' if ssh_port is not None else None,
         'ssh_port': ssh_port,
         'machine_id': machine_id,
         'status_msg': status_msg,
@@ -60,10 +63,11 @@ def _provision_config() -> common.ProvisionConfig:
 
 
 def _launch_vast(network_tier: resources_utils.NetworkTier,
-                 reliable_hosts: bool = False) -> str:
+                 reliable_hosts: bool = False,
+                 instance_type: str = _A100_INSTANCE_TYPE) -> str:
     return vast_utils.launch(
         name='test-head',
-        instance_type=_A100_INSTANCE_TYPE,
+        instance_type=instance_type,
         region='US',
         disk_size=30,
         image_name='vastai/base:0.0.2',
@@ -107,6 +111,59 @@ def _mock_vast_sdk(monkeypatch):
     }
     monkeypatch.setattr(vast_utils.vast, 'vast', lambda: sdk)
     return sdk
+
+
+@pytest.mark.parametrize(('contract_gpu', 'count', 'memory', 'accepted'), [
+    ('GB10', 1, None, True),
+    ('GB10', 1, 0, True),
+    ('GB10', 1, False, False),
+    ('GB10', 1, float('inf'), False),
+    ('GB10', 1, 92160, False),
+    ('GB10', 1.5, 0, False),
+    ('GB10', 2, 0, False),
+    ('RTX 5090', 1, 0, False),
+])
+def test_gb10_contract_defers_only_unknown_memory(monkeypatch, contract_gpu,
+                                                  count, memory, accepted):
+    """Rent a matching GB10 even when memory must be checked after boot."""
+    sdk = _mock_vast_sdk(monkeypatch)
+    sdk.search_offers.return_value[0].update(gpu_name='GB10',
+                                             gpu_ram=121856,
+                                             cpu_cores=20,
+                                             cpu_ram=124608)
+    sdk.show_instance.return_value.update(gpu_name=contract_gpu,
+                                          num_gpus=count,
+                                          gpu_ram=memory)
+
+    if accepted:
+        assert _launch_vast(resources_utils.NetworkTier.STANDARD,
+                            instance_type=_GB10_INSTANCE_TYPE) == '3'
+        sdk.destroy_instance.assert_not_called()
+    else:
+        with pytest.raises(exceptions.VastProvisioningError,
+                           match='could not be verified'):
+            _launch_vast(resources_utils.NetworkTier.STANDARD,
+                         instance_type=_GB10_INSTANCE_TYPE)
+        sdk.destroy_instance.assert_called_once_with(id='3')
+
+
+def test_vast_remove_checks_provider_response(monkeypatch):
+    """Treat an unsuccessful provider response as a failed cleanup."""
+    sdk = _mock_vast_sdk(monkeypatch)
+    sdk.destroy_instance.return_value = {'success': False}
+
+    with pytest.raises(RuntimeError, match='did not destroy instance 3'):
+        vast_utils.remove('3')
+
+
+def test_vast_remove_accepts_already_destroyed_instance(monkeypatch):
+    """Treat Vast's HTTP 404 response as completed cleanup."""
+    sdk = _mock_vast_sdk(monkeypatch)
+    response = requests.Response()
+    response.status_code = 404
+    sdk.destroy_instance.side_effect = requests.HTTPError(response=response)
+
+    vast_utils.remove('3')
 
 
 def test_vast_template_persists_network_tier(tmp_path):
@@ -317,7 +374,7 @@ def test_build_docker_login_args_quotes_shell_metacharacters():
     login_args = vast_instance._build_docker_login_args(login_config)
 
     assert login_args == (
-        "-u 'robot$project+pull' -p 'token$with&metacharacters' "
+        '-u \'robot$project+pull\' -p \'token$with&metacharacters\' '
         'registry.example.com')
 
 
@@ -333,11 +390,9 @@ def test_run_instances_passes_generated_registry_login_to_vast(monkeypatch):
                         lambda *_args, **_kwargs: {})
     launch = mock.Mock(return_value='instance-1')
     monkeypatch.setattr(vast_utils, 'launch', launch)
-    monkeypatch.setattr(vast_instance, '_wait_for_instances_ready',
-                        lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
-        vast_utils, 'list_instances',
-        lambda: {'instance-1': _instance('instance-1', 'RUNNING')})
+        vast_instance, '_wait_for_instances_ready', lambda *_args, **_kwargs:
+        {'instance-1': _instance('instance-1', 'RUNNING', ssh_port=22)})
 
     vast_instance.run_instances('US', 'test', 'test', configuration)
 
@@ -471,7 +526,7 @@ def test_run_instances_returns_resumed_instance_ids(monkeypatch):
 
     start.assert_called_once_with('instance-1')
     assert record.resumed_instance_ids == ['instance-1']
-    assert record.created_instance_ids == []
+    assert not record.created_instance_ids
 
 
 def test_run_instances_rejects_mismatched_adopted_gpu(monkeypatch):
@@ -533,6 +588,64 @@ def test_wait_for_instances_ready_times_out_without_ssh(monkeypatch):
             created_instance_ids=['instance-1'])
 
 
+def test_vast_readiness_waits_for_a_complete_ssh_endpoint(monkeypatch):
+    """Wait through a transient API failure and a missing gateway hostname."""
+    almost_ready = _instance('first', 'RUNNING', ssh_port=22)
+    almost_ready['ssh_host'] = None
+    almost_ready['public_ipaddr'] = '192.0.2.1'
+    ready = _instance('first', 'RUNNING', ssh_port=1234)
+    ready['ports'] = {'22/tcp': [{'HostPort': '4321'}]}
+    get_instances = mock.Mock(side_effect=[
+        requests.Timeout('status request timed out'),
+        {
+            'first': almost_ready
+        },
+        {
+            'first': ready
+        },
+    ])
+    sleep = mock.Mock()
+    monkeypatch.setattr(vast_instance, '_filter_instances', get_instances)
+    monkeypatch.setattr(vast_instance, 'time',
+                        mock.Mock(monotonic=lambda: 0, sleep=sleep))
+
+    assert vast_instance._wait_for_instances_ready('test', 1, 30,
+                                                   ['first']) == {
+                                                       'first': ready
+                                                   }
+    assert sleep.call_args_list == [mock.call(10), mock.call(10)]
+    assert vast_instance._ssh_endpoint(ready) == ('ssh1.vast.ai', 1234)
+    ready['ssh_host'] = None
+    ready['public_ipaddr'] = '192.0.2.1'
+    assert vast_instance._ssh_endpoint(ready) == ('192.0.2.1', 4321)
+
+
+def test_vast_loading_rental_uses_full_timeout(monkeypatch):
+    """Keep an image pull running beyond the deadline for stalled rentals."""
+    now = 0
+    ready = _instance('first', 'RUNNING', ssh_port=22)
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def filter_instances(*args):
+        del args
+        return {'first': ready if now >= 20 else _instance('first', 'LOADING')}
+
+    monkeypatch.setattr(vast_instance, '_filter_instances', filter_instances)
+    monkeypatch.setattr(vast_instance, 'time',
+                        mock.Mock(monotonic=lambda: now, sleep=sleep))
+
+    assert vast_instance._wait_for_instances_ready('test',
+                                                   1,
+                                                   30, ['first'],
+                                                   startup_deadline=15) == {
+                                                       'first': ready
+                                                   }
+    assert now == 20
+
+
 def test_run_instances_retries_once_on_a_different_machine(monkeypatch):
     first_failure = exceptions.VastProvisioningError(
         'Vast instance provisioning failed for instance-1 (EXITED).',
@@ -582,6 +695,63 @@ def test_run_instances_retries_once_on_a_different_machine(monkeypatch):
         'excluded_machine_ids'] == [10]
     assert record.head_instance_id == 'instance-2'
     assert record.created_instance_ids == ['instance-2']
+
+
+@pytest.mark.parametrize('cleanup_succeeds', [False, True])
+def test_stalled_rental_reserves_time_for_safe_replacement(
+        monkeypatch, cleanup_succeeds):
+    """Replace a stalled rental within the budget only after cleanup."""
+    now = 0
+    active = {}
+    launch_calls = []
+    removed = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def launch(**kwargs):
+        launch_calls.append((now, kwargs['excluded_machine_ids'][:]))
+        if len(launch_calls) == 1:
+            active['first'] = _instance('first',
+                                        'NULL',
+                                        machine_id=10,
+                                        status_msg='Starting with secret')
+            return 'first'
+        # A recently deleted rental can still appear in the provider list.
+        active['first'] = _instance('first', 'EXITED', machine_id=10)
+        active['second'] = _instance('second',
+                                     'RUNNING',
+                                     ssh_port=22,
+                                     machine_id=20)
+        return 'second'
+
+    def remove(instance_id):
+        if not cleanup_succeeds:
+            raise RuntimeError('destroy request failed')
+        removed.append(instance_id)
+        del active[instance_id]
+
+    monkeypatch.setattr(vast_instance, 'time',
+                        mock.Mock(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(vast_utils, 'get_api_key', lambda: 'secret')
+    monkeypatch.setattr(vast_utils, 'launch', launch)
+    monkeypatch.setattr(vast_utils, 'list_instances', lambda: dict(active))
+    monkeypatch.setattr(vast_utils, 'remove', remove)
+
+    if cleanup_succeeds:
+        record = vast_instance.run_instances('US', 'test', 'test',
+                                             _provision_config())
+        assert record.head_instance_id == 'second'
+        assert launch_calls == [(0, []), (15, [10])]
+        assert removed == ['first']
+    else:
+        with pytest.raises(exceptions.VastProvisioningError,
+                           match='NULL.*<redacted>') as error:
+            vast_instance.run_instances('US', 'test', 'test',
+                                        _provision_config())
+        assert 'secret' not in str(error.value)
+        assert launch_calls == [(0, [])]
 
 
 def test_run_instances_selects_head_from_requested_cluster(monkeypatch):

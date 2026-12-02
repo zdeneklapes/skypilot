@@ -10,6 +10,7 @@ from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import common
 from sky.adaptors import vast as vast_adaptor
+from sky.skylet import constants
 from sky.utils import registry
 from sky.utils import resources_utils
 from sky.utils import ux_utils
@@ -257,6 +258,26 @@ class Vast(clouds.Cloud):
             default_value=30 * 60,
             override_configs=resources.cluster_config_overrides,
         )
+        gb10_gpu_check_command = None
+        instance_type = resources.instance_type
+        assert instance_type is not None, resources
+        metadata = vast_adaptor.get_instance_type_metadata(instance_type)
+        if metadata.gpu_name.casefold() == 'gb10':
+            gpu_ram_mib = metadata.gpu_ram_mib
+            if gpu_ram_mib is None:
+                # Legacy type IDs store per-device memory in the catalog.
+                requirements = vast_adaptor.get_offer_requirements(
+                    instance_type,
+                    None,
+                    disk_size=1,
+                    datacenter_only=False,
+                    reliable_hosts=False,
+                    network_tier=network_tier)
+                gpu_ram_mib = requirements.gpu_ram_mib
+            gb10_gpu_check_command = (
+                f'timeout -k 5s 60s {constants.SKY_PYTHON_CMD} '
+                f'-m sky.provision.vast.gpu_check '
+                f'{metadata.num_gpus} {gpu_ram_mib}')
         return {
             'instance_type': resources.instance_type,
             'custom_resources': custom_resources,
@@ -268,6 +289,7 @@ class Vast(clouds.Cloud):
             'resolved_shape': resolved_offer is not None,
             'max_hourly_cost': resources.max_hourly_cost,
             'provision_timeout': provision_timeout,
+            'gb10_gpu_check_command': gb10_gpu_check_command,
             'create_instance_kwargs': create_instance_kwargs or {},
         }
 

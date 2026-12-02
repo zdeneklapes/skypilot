@@ -12,6 +12,8 @@ import shlex
 import time
 from typing import Any, Dict, Iterable, List, Optional
 
+import requests
+
 from sky import exceptions
 from sky import sky_logging
 from sky.adaptors import vast
@@ -130,21 +132,28 @@ def matches_gpu(offer: Any, requirements: vast.VastOfferRequirements) -> bool:
     if not isinstance(offer, dict):
         return False
     offer_num_gpus = offer.get('num_gpus')
-    if offer_num_gpus is None:
+    raw_ram = offer.get('gpu_ram')
+    if (offer_num_gpus is None or isinstance(offer_num_gpus, bool) or
+            isinstance(raw_ram, bool)):
         return False
     try:
-        normalized_num_gpus = int(offer_num_gpus)
+        normalized_num_gpus = float(offer_num_gpus)
+        offer_gpu_ram_mib = float(raw_ram) if raw_ram is not None else 0
     except (TypeError, ValueError):
         return False
-    try:
-        offer_gpu_ram_mib = float(offer['gpu_ram'])
-    except (KeyError, TypeError, ValueError):
-        return False
-    return (str(offer.get('gpu_name') or '').replace(
-        '_', ' ').strip().casefold() == str(
-            requirements.gpu_name or '').replace('_', ' ').strip().casefold()
-            and normalized_num_gpus == requirements.num_gpus and
-            offer_gpu_ram_mib >= requirements.gpu_ram_mib)
+    expected_gpu_name = requirements.gpu_name.replace('_',
+                                                      ' ').strip().casefold()
+    actual_gpu_name = str(offer.get('gpu_name') or
+                          '').replace('_', ' ').strip().casefold()
+    # Vast may omit dedicated VRAM on GB10. Live offers still need to meet
+    # the memory requirement, and the runtime setup checks GB10 via CUDA.
+    deferred_memory_check = (expected_gpu_name == 'gb10' and
+                             offer_gpu_ram_mib == 0)
+    return (actual_gpu_name == expected_gpu_name and
+            normalized_num_gpus == requirements.num_gpus and
+            math.isfinite(offer_gpu_ram_mib) and
+            (deferred_memory_check or
+             offer_gpu_ram_mib >= requirements.gpu_ram_mib))
 
 
 def _validate_created_instance(
@@ -392,7 +401,7 @@ def launch(name: str,
             _validate_created_instance(new_instance, requirements)
         except Exception as exc:  # pylint: disable=broad-except
             try:
-                vast.vast().destroy_instance(id=contract_id)
+                remove(contract_id)
             except Exception as cleanup_exc:  # pylint: disable=broad-except
                 logger.warning('Failed to destroy Vast contract %s: %s',
                                contract_id, cleanup_exc)
@@ -422,7 +431,14 @@ def stop(instance_id: str) -> None:
 
 def remove(instance_id: str) -> None:
     """Terminates the given instance."""
-    vast.vast().destroy_instance(id=instance_id)
+    try:
+        response = vast.vast().destroy_instance(id=instance_id)
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 404:
+            return
+        raise
+    if isinstance(response, dict) and response.get('success') is False:
+        raise RuntimeError(f'Vast did not destroy instance {instance_id}.')
 
 
 def get_ssh_ports(cluster_name: str) -> List[int]:
