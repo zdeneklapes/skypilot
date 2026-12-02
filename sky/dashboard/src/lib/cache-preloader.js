@@ -93,7 +93,7 @@ class CachePreloader {
 
   /**
    * Register a plugin page with its fetch functions for background preloading
-   * @param {string} pageName - The plugin page name (e.g., 'gpu-manager')
+   * @param {string} pageName - The plugin page name (e.g., 'my-page')
    * @param {Array<{fn: Function, args: Array}>} functions - Functions to preload
    */
   registerPluginPage(pageName, functions) {
@@ -188,13 +188,12 @@ class CachePreloader {
       if (force) {
         dashboardCache.invalidate(getWorkspaces);
       }
-      const workspacesData = await dashboardCache.get(getWorkspaces);
-      const workspaceNames = Object.keys(workspacesData || {});
+      await dashboardCache.get(getWorkspaces);
 
       if (force) {
         dashboardCache.invalidateFunction(getEnabledCloudsBatch);
       }
-      await dashboardCache.get(getEnabledCloudsBatch, [workspaceNames, false]);
+      await dashboardCache.get(getEnabledCloudsBatch, [false]);
     } catch (error) {
       console.error('[CachePreloader] Error loading enabled clouds:', error);
     }

@@ -5,6 +5,23 @@ import enum
 import colorama
 
 
+class AutodownIntentState(str, enum.Enum):
+    """Durable states for server-reconciled cluster autodown.
+
+    Callers own the allowed transition graph; the persistence API enforces the
+    caller-supplied expected states plus incarnation and generation fences.
+    """
+
+    CONFIGURING = 'CONFIGURING'
+    ARMED = 'ARMED'
+    PREPARING = 'PREPARING'
+    READY = 'READY'
+    EXECUTING = 'EXECUTING'
+    RETRY_WAIT = 'RETRY_WAIT'
+    SUCCEEDED = 'SUCCEEDED'
+    CANCELLED = 'CANCELLED'
+
+
 class ClusterStatus(enum.Enum):
     """Cluster status as recorded in local cache.
 

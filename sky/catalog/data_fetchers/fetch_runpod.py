@@ -19,7 +19,6 @@ import traceback
 from typing import Any, Dict, List, Optional, Set, Union
 
 import pandas as pd
-import requests
 import runpod
 from runpod.api import graphql
 
@@ -303,34 +302,25 @@ REGION_ZONES = {
     ],
 }
 
-_REST_OPENAPI_URL = 'https://rest.runpod.io/v1/openapi.json'
 _launchable_region_zones: Optional[Dict[str, List[str]]] = None
 
 
 def get_launchable_region_zones() -> Dict[str, List[str]]:
-    """REGION_ZONES restricted to data centers the REST launch API accepts.
-
-    The hardcoded zone table drifts from RunPod's deployable set, and the
-    REST create-pod API rejects a request whose zone list contains even one
-    unknown id. Advertising only launchable zones keeps catalog entries
-    consistent with what provisioning can actually use.
-    """
+    """Intersect known country groupings with the REST v2 data-center catalog."""
     global _launchable_region_zones
     if _launchable_region_zones is not None:
         return _launchable_region_zones
     try:
-        response = requests.get(_REST_OPENAPI_URL, timeout=30)
-        response.raise_for_status()
-        properties = (response.json()['components']['schemas']['PodCreateInput']
-                      ['properties'])
-        launchable = set(properties['dataCenterIds']['items']['enum'])
-    except Exception as e:  # pylint: disable=broad-except
-        print('Could not fetch the RunPod REST data center list; '
-              f'keeping all zones: {e}')
+        launchable = {
+            center['id'] for center in runpod_adaptor.rest_list(
+                '/catalog/datacenters', 'dataCenters')
+        }
+    except (KeyError, RuntimeError) as e:
+        print(f'Could not fetch the RunPod data-center catalog: {e}')
         return REGION_ZONES
     filtered = {
-        region: [zone for zone in zones if zone in launchable
-                ] for region, zones in REGION_ZONES.items()
+        region: [zone for zone in zones if zone in launchable]
+        for region, zones in REGION_ZONES.items()
     }
     _launchable_region_zones = {
         region: zones for region, zones in filtered.items() if zones

@@ -77,7 +77,13 @@ class RunPod(clouds.Cloud):
             A dict of {feature: reason} for the features not supported by the
             cloud implementation.
         """
-        del resources  # unused
+        if not resources.use_spot:
+            return {
+                **cls._CLOUD_UNSUPPORTED_FEATURES,
+                clouds.CloudImplementationFeatures.CUSTOM_NETWORK_TIER:
+                    'RunPod on-demand pods do not expose minimum bandwidth '
+                    'filters. Use spot or network_tier: standard.',
+            }
         return cls._CLOUD_UNSUPPORTED_FEATURES
 
     @classmethod
@@ -455,10 +461,8 @@ class RunPod(clouds.Cloud):
             return True, None
         except Exception as e:  # pylint: disable=broad-except
             error_msg = common_utils.format_exception(e, use_bracket=True)
-            if isinstance(e, runpod_sdk_adaptor.runpod.error.QueryError):
-                error_msg_lower = str(e).lower()
-                auth_keywords = ['unauthorized', 'forbidden', '401', '403']
-                if any(keyword in error_msg_lower for keyword in auth_keywords):
+            if isinstance(e, runpod_sdk_adaptor.RunPodRestError):
+                if e.is_auth_error():
                     return False, (
                         'RunPod API key is invalid or lacks required '
                         f'permissions. {error_msg}')

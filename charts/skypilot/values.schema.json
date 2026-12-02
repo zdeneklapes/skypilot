@@ -281,6 +281,9 @@
                 "null"
             ],
             "properties": {
+                "allowUnauthenticated": {
+                    "type": "boolean"
+                },
                 "externalProxy": {
                     "type": [
                         "object",
@@ -298,6 +301,24 @@
                         },
                         "jwtIdentityClaim": {
                             "type": "string"
+                        },
+                        "requireDirectAccessProtection": {
+                            "type": [
+                                "boolean",
+                                "null"
+                            ]
+                        },
+                        "upstreamSecret": {
+                            "type": [
+                                "string",
+                                "null"
+                            ]
+                        },
+                        "upstreamSecretName": {
+                            "type": [
+                                "string",
+                                "null"
+                            ]
                         }
                     }
                 },
@@ -367,6 +388,9 @@
                             "type": "boolean"
                         }
                     }
+                },
+                "providedExternally": {
+                    "type": "boolean"
                 },
                 "serviceAccount": {
                     "type": [
@@ -606,6 +630,15 @@
                 },
                 "unified": {
                     "type": "boolean"
+                },
+                "upstreamAuthEnabled": {
+                    "type": "boolean"
+                },
+                "upstreamSecret": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
                 }
             }
         },
@@ -632,6 +665,13 @@
                                 },
                                 "use-gzip": {
                                     "type": "string"
+                                },
+                                "use-http2": {
+                                    "type": [
+                                        "string",
+                                        "boolean",
+                                        "null"
+                                    ]
                                 }
                             }
                         },
@@ -698,6 +738,34 @@
                         "string",
                         "null"
                     ]
+                }
+            }
+        },
+        "networkPolicy": {
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "type": "boolean"
+                },
+                "extraFrom": {
+                    "type": "array"
+                },
+                "ingressController": {
+                    "type": "object",
+                    "properties": {
+                        "namespaceSelector": {
+                            "type": [
+                                "object",
+                                "null"
+                            ]
+                        },
+                        "podSelector": {
+                            "type": [
+                                "object",
+                                "null"
+                            ]
+                        }
+                    }
                 }
             }
         },

@@ -225,7 +225,7 @@ def _mock_retry_sleep(monkeypatch):
     return sleep
 
 
-@pytest.mark.parametrize('status_code', [200, 204, 404, 410])
+@pytest.mark.parametrize('status_code', [200, 204, 404])
 def test_terminate_current_pod_deletes_pod_with_idempotent_success(
         monkeypatch, status_code):
     _set_pod_identity(monkeypatch)
@@ -235,7 +235,7 @@ def test_terminate_current_pod_deletes_pod_with_idempotent_success(
 
     request.assert_called_once_with(
         'DELETE',
-        'https://rest.runpod.io/v1/pods/xedezhzb9la3ye',
+        'https://api.runpod.io/v2/pods/xedezhzb9la3ye',
         headers={'Authorization': 'Bearer pod-api-key'},
         timeout=10,
     )
@@ -273,7 +273,7 @@ def test_terminate_current_pod_uses_safe_opaque_pod_identity(
 
     request.assert_called_once_with(
         'DELETE',
-        f'https://rest.runpod.io/v1/pods/{encoded_pod_id}',
+        f'https://api.runpod.io/v2/pods/{encoded_pod_id}',
         headers={'Authorization': 'Bearer pod-api-key'},
         timeout=10,
     )

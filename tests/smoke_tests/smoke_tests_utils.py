@@ -2,6 +2,7 @@ import configparser
 import contextlib
 import enum
 import functools
+import hashlib
 import inspect
 import json
 import os
@@ -16,6 +17,7 @@ from types import MethodType
 from typing import (Any, BinaryIO, Callable, Dict, Generator, List, NamedTuple,
                     Optional, Sequence, Set, Tuple, Union)
 from unittest.mock import patch
+import urllib.parse
 import uuid
 
 import colorama
@@ -25,6 +27,7 @@ from smoke_tests.docker import docker_utils
 
 import sky
 from sky import clouds
+from sky import jobs
 from sky import serve
 from sky import skypilot_config
 from sky.client import sdk
@@ -232,7 +235,13 @@ _WAIT_UNTIL_VOLUME_IS_NOT_FOUND = (
     'start_time=$SECONDS; '
     'while true; do '
     'vols=$(sky volumes ls); '
-    'if ! echo "$vols" | grep -q "{volume_name}"; then '
+    # Matched on the whole first field, as the readiness wait is, so that a
+    # longer name containing this one -- another test's, or the same test's in
+    # a concurrent run -- cannot hold the wait open. `{awk_match}` widens that
+    # to a prefix, for a caller waiting on every volume of one cluster.
+    'found=$(echo "$vols" | awk -v n="{volume_name}" '
+    '\'{awk_match} {{print $1; exit}}\'); '
+    'if [ -z "$found" ]; then '
     '  echo "Volume {volume_name} successfully removed."; break; '
     'fi; '
     'if (( $SECONDS - $start_time > {timeout} )); then '
@@ -246,9 +255,19 @@ _WAIT_UNTIL_VOLUME_IS_NOT_FOUND = (
 
 
 def get_cmd_wait_until_volume_is_not_found(volume_name: str,
-                                           timeout: int = 120):
+                                           timeout: int = 120,
+                                           match_prefix: bool = False):
+    """Blocks until no volume named `volume_name` is listed.
+
+    With `match_prefix`, until no volume whose name *starts with* it is: the
+    volumes a launch creates for a task's inline `volumes:` entries are named
+    after the cluster, one per mount path, so that is how a caller waits for
+    all of them.
+    """
+    awk_match = 'index($1, n) == 1' if match_prefix else '$1 == n'
     return _WAIT_UNTIL_VOLUME_IS_NOT_FOUND.format(volume_name=volume_name,
-                                                  timeout=timeout)
+                                                  timeout=timeout,
+                                                  awk_match=awk_match)
 
 
 _WAIT_UNTIL_VOLUME_IS_READY = (
@@ -598,6 +617,35 @@ def get_replica_cluster_name_on_gcp(name: str, replica_id: int) -> str:
         cluster_name, sky.GCP.max_cluster_name_length())
 
 
+def get_managed_job_cluster_name_prefix_on_gcp(job_name: str) -> str:
+    """Prefix of a managed job's GCP cluster name that is safe to filter on.
+
+    The jobs controller names a job's cluster
+    ``<job_name[:JOBS_CLUSTER_NAME_PREFIX_LENGTH]>-<job_id>`` and the GCP
+    provisioner then applies ``make_cluster_name_on_cloud`` with GCP's 35-char
+    limit, which truncates the display name and appends
+    ``-<2-char hash>-<8-char user hash>``. The 24- to 25-char names that
+    ``get_cluster_name`` produces no longer fit, so the job id and the tail of
+    the name are cut off and a ``labels.ray-cluster-name:<full name>`` filter
+    never matches. Only the leading ``35 - 2 - 1 - 9 = 23`` characters are
+    guaranteed to survive, so return those. gcloud's ``:`` operator is a
+    word-prefix match, so the prefix also matches when nothing was truncated.
+    Matching on ~23 chars keeps the first two chars of ``test_id``, the same
+    entropy the filter had before ``test_id`` grew to four chars.
+    """
+    display_name_prefix = common_utils.make_cluster_name_on_cloud(
+        job_name, jobs.JOBS_CLUSTER_NAME_PREFIX_LENGTH, add_user_hash=False)
+    # '-<user hash>' is appended after the cluster name hash.
+    user_hash_length = common_utils.USER_HASH_LENGTH + 1
+    max_length = sky.GCP.max_cluster_name_length()
+    assert max_length is not None
+    keep = (max_length - common_utils.CLUSTER_NAME_HASH_LENGTH - 1 -
+            user_hash_length)
+    # A cut can land on a separator; a trailing '-' would make the gcloud
+    # ':' pattern end in an empty word.
+    return display_name_prefix[:keep].rstrip('-')
+
+
 def terminate_gcp_replica(name: str, zone: str, replica_id: int) -> str:
     name_on_cloud = get_replica_cluster_name_on_gcp(name, replica_id)
     query_cmd = (f'gcloud compute instances list --filter='
@@ -674,6 +722,11 @@ def override_sky_config(
         )
     if is_grpc_enabled_test():
         env_overrides[env_options.Options.ENABLE_GRPC.env_key] = '1'
+    if is_remote_identity_none_test():
+        # After the shallow update above, which would replace a test's whole
+        # `kubernetes` dict.
+        override_sky_config_dict.set_nested(('kubernetes', 'remote_identity'),
+                                            'NONE')
 
     if not override_sky_config_dict:
         yield None
@@ -797,6 +850,14 @@ def run_one_test(test: Test, check_sky_status: bool = True) -> None:
     if test.env:
         env_dict.update(test.env)
 
+    # The test's overall exit status. Tracked separately from any single
+    # `proc` because a command may be a callable, which has no process
+    # behind it: a test whose first command is a callable would otherwise
+    # reach the reporting block below with `proc` unbound and die with
+    # `UnboundLocalError`, masking the real failure in the pytest summary.
+    returncode = 0
+    command = None
+
     with override_sky_config(test, env_dict, config_dict=test.config_dict):
         for command in test.commands:
             if callable(command):
@@ -812,7 +873,7 @@ def run_one_test(test: Test, check_sky_status: bool = True) -> None:
                     test.echo(error_in_callable)
                     write(error_in_callable + '\n')
                     flush()
-                    proc.returncode = 1
+                    returncode = 1
                     break
                 continue
             write(f'+ {command}\n')
@@ -835,18 +896,18 @@ def run_one_test(test: Test, check_sky_status: bool = True) -> None:
                 flush()
                 # Kill the current process.
                 proc.terminate()
-                proc.returncode = 1  # None if we don't set it.
+                returncode = 1  # proc.returncode is None if we don't set it.
                 break
 
-            if proc.returncode:
+            returncode = proc.returncode
+            if returncode:
                 break
 
         style = colorama.Style
         fore = colorama.Fore
-        outcome = (
-            f'{fore.RED}Failed{style.RESET_ALL} (returned {proc.returncode})'
-            if proc.returncode else f'{fore.GREEN}Passed{style.RESET_ALL}')
-        reason = f'\nReason: {command}' if proc.returncode else ''
+        outcome = (f'{fore.RED}Failed{style.RESET_ALL} (returned {returncode})'
+                   if returncode else f'{fore.GREEN}Passed{style.RESET_ALL}')
+        reason = f'\nReason: {command}' if returncode else ''
         msg = (f'{outcome}.'
                f'{reason}')
         if log_to_stdout:
@@ -856,7 +917,7 @@ def run_one_test(test: Test, check_sky_status: bool = True) -> None:
             test.echo(msg)
             write(msg)
 
-        if proc.returncode:
+        if returncode:
             # Fetch controller logs for failed jobs
             script_path = os.path.join(os.path.dirname(__file__), 'scripts',
                                        'fetch_failed_job_logs.sh')
@@ -901,7 +962,7 @@ def run_one_test(test: Test, check_sky_status: bool = True) -> None:
                     write(f'Server log file not found: {log_path}')
                 write('=== End of Sky API Server Log ===')
 
-        if (proc.returncode == 0 or
+        if (returncode == 0 or
                 pytest.terminate_on_failure) and test.teardown is not None:
             subprocess_utils.run(
                 test.teardown,
@@ -912,7 +973,7 @@ def run_one_test(test: Test, check_sky_status: bool = True) -> None:
                 env=env_dict,
             )
 
-        if proc.returncode:
+        if returncode:
             if log_to_stdout:
                 raise Exception(f'test failed')
             else:
@@ -1117,9 +1178,11 @@ def launch_cluster_for_cloud_cmd(cloud: str,
         # running the test on the remote server if --remote-server is specified.
         return 'true'
     else:
-        return (
-            f'sky launch -y -c {cluster_name} --infra {cloud} {LOW_RESOURCE_ARG} --async'
-        )
+        # The helper's kubectl needs its pod's token, which NONE removes.
+        identity = (' --config kubernetes.remote_identity=SERVICE_ACCOUNT'
+                    if is_remote_identity_none_test() else '')
+        return (f'sky launch -y -c {cluster_name} --infra {cloud} '
+                f'{LOW_RESOURCE_ARG} --async{identity}')
 
 
 def k8s_landed_context_file(name: str) -> str:
@@ -1350,6 +1413,11 @@ def is_grpc_enabled_test() -> bool:
     return os.environ.get('PYTEST_SKYPILOT_GRPC_ENABLED', None) is not None
 
 
+def is_remote_identity_none_test() -> bool:
+    return os.environ.get('PYTEST_SKYPILOT_REMOTE_IDENTITY_NONE',
+                          None) is not None
+
+
 def pytest_config_file_override() -> Optional[str]:
     return os.environ.get('PYTEST_SKYPILOT_CONFIG_FILE_OVERRIDE', None)
 
@@ -1359,7 +1427,14 @@ def services_account_token_configured_in_env_file() -> bool:
     if file_path is not None:
         with open(file_path, 'r') as f:
             content = f.read()
-            print(content, file=sys.stderr, flush=True)
+            # Which env-file config a run picked up is worth seeing in the
+            # log, but the file is a client config: it carries
+            # api_server.service_account_token in plaintext. Print it through
+            # the same redaction the config dumps use, never raw.
+            print(config_utils.dump_redacted_yaml(
+                yaml_utils.safe_load(content)),
+                  file=sys.stderr,
+                  flush=True)
             return 'service_account_token' in content
     return False
 
@@ -1383,6 +1458,33 @@ def get_api_server_url() -> str:
     return server_common.get_server_url()
 
 
+def endpoint_url_has_credentials() -> bool:
+    """Whether the API server endpoint URL embeds basic-auth credentials.
+
+    TEMPORARY. This exists to work around a known gap in OSS auth and every
+    caller must be removed once that gap is fixed.
+
+    A URL of the form ``https://user:pw@host`` is the documented login for the
+    helm chart's basic-auth ingress. A job launched with ``api_server_access``
+    gets that URL copied into its pod next to a service-account token. When
+    the pod's client sends a request, ``requests`` builds a Basic header from
+    the URL credentials and overwrites the ``Authorization: Bearer`` header
+    the token was set on (``PreparedRequest.prepare_auth``; reproduced on
+    requests 2.34.2). The ingress validates Basic and strips the header, so
+    the API server gets no credential and records the job under the pod's
+    self-generated user id instead of the launching user's.
+
+    A test that expects the launching user to see a job launched from a task
+    cannot pass under this condition. Callers relax to all-users queries when
+    this returns True and stay strict everywhere else. Returns False when the
+    endpoint URL cannot be parsed.
+    """
+    try:
+        return urllib.parse.urlsplit(get_api_server_url()).username is not None
+    except ValueError:
+        return False
+
+
 def get_metrics_server_url() -> str:
     """Get the metrics server URL in the test environment."""
     if is_remote_server_test():
@@ -1400,6 +1502,27 @@ def is_docker_remote_api_server() -> bool:
     if is_remote_server_test():
         return 'host.docker.internal' in get_api_server_url()
     return False
+
+
+def get_api_server_config() -> Dict[str, Any]:
+    """Returns the API server's own config (not this client's)."""
+    response = server_common.make_authenticated_request(
+        'GET', '/workspaces/config', server_url=get_api_server_url())
+    return get_response_from_request_id_dashboard(
+        server_common.get_request_id(response))
+
+
+def update_api_server_config(config: Dict[str, Any]) -> None:
+    """Replaces the API server's config, e.g. to set keys a remote server
+    ignores in a client's config. Restore the original after the test."""
+    body = payloads.UpdateConfigBody(config=config)
+    response = server_common.make_authenticated_request(
+        'POST',
+        '/workspaces/config',
+        json=json.loads(body.model_dump_json()),
+        server_url=get_api_server_url())
+    get_response_from_request_id_dashboard(
+        server_common.get_request_id(response))
 
 
 def get_dashboard_cluster_status_request_id() -> str:
@@ -1458,6 +1581,92 @@ def with_config(cmd: str, config_path: str) -> str:
             f'{cmd}')
 
 
+def write_api_server_config(config: Optional[Dict[str, Any]] = None) -> str:
+    """Writes the local API server's config, plus `config`, to a new file.
+
+    For keys the server ignores in a client's config, such as `logs`, which a
+    test can only set by restarting the server with them (see
+    restart_api_server_with_config). Starts from the server's default config
+    file, without its `logs`, so the restarted server keeps its other settings.
+
+    The file is not deleted when the test exits: the server reads it on every
+    request, and a test that fails under --no-terminate-on-failure skips the
+    teardown that restores the server. The caller removes it once the test
+    passes.
+
+    Returns:
+        The path of the written file.
+    """
+    path = os.path.expanduser(skypilot_config.get_user_config_path())
+    base = (skypilot_config.parse_and_validate_config_file(path)
+            if os.path.exists(path) else config_utils.Config())
+    base.pop('logs', None)
+    if config is not None:
+        base = skypilot_config.overlay_skypilot_config(
+            base, config_utils.Config(config))
+    with tempfile.NamedTemporaryFile(mode='w',
+                                     prefix='server_config_',
+                                     suffix='.yaml',
+                                     delete=False) as f:
+        # An empty config is left empty rather than dumped as '{}', so that a
+        # test can append further top-level keys to the file.
+        if base:
+            f.write(yaml_utils.dump_yaml_str(dict(base)))
+        return f.name
+
+
+def restart_api_server_with_config(config_path: str) -> str:
+    """Restarts the local API server with the config at `config_path`.
+
+    Tests using this must be marked no_remote_server, and restore the server
+    with RESTORE_API_SERVER_CONFIG in their teardown.
+    """
+    return (f'export {skypilot_config.ENV_VAR_GLOBAL_CONFIG}={config_path} && '
+            f'{SKY_API_RESTART}')
+
+
+# Restarts the local API server with its default config file.
+RESTORE_API_SERVER_CONFIG = (
+    f'unset {skypilot_config.ENV_VAR_GLOBAL_CONFIG} && '
+    f'{SKY_API_RESTART}')
+
+
+def assert_header_user_role_cmd(email: str, role: str) -> str:
+    """Shell command asserting the auth-proxy identity `email` has `role`.
+
+    Its first request with the header creates it and seeds its role.
+    """
+    base_url = ENDPOINT.rsplit('/api/health', 1)[0]
+    # The name check: /users/role answers admin for a caller without the
+    # header too.
+    return (f'r=$(curl -sS -H "X-Auth-Request-Email: {email}" '
+            f'{base_url}/users/role); echo "$r"; '
+            f'echo "$r" | python3 -c "import sys, json; '
+            f'd = json.load(sys.stdin); '
+            f"assert (d.get('name'), d.get('role')) == ({email!r}, {role!r}), "
+            f'd"')
+
+
+def promote_header_user_to_admin_cmd(email: str) -> str:
+    """Shell command creating the auth-proxy identity `email` as an admin.
+
+    The promotion is sent without the header, as the local unauthenticated
+    caller, which is admin.
+    """
+    base_url = ENDPOINT.rsplit('/api/health', 1)[0]
+    user_id = hashlib.md5(
+        email.encode(),
+        usedforsecurity=False).hexdigest()[:common_utils.USER_HASH_LENGTH]
+    body = json.dumps({'user_id': user_id, 'role': 'admin'})
+    return (f'curl -sS -o /dev/null -H "X-Auth-Request-Email: {email}" '
+            f'{base_url}/users/role && '
+            f'code=$(curl -sS -o /dev/null -w "%{{http_code}}" -X POST '
+            f'-H "Content-Type: application/json" -d \'{body}\' '
+            f'{base_url}/users/update); echo "promote {email}: HTTP $code"; '
+            f'[ "$code" = 200 ] || exit 1; '
+            f'{assert_header_user_role_cmd(email, "admin")}')
+
+
 def _get_controller_pod_name(controller_name: str) -> str:
     return (
         'kubectl get pods -l app -o custom-columns=NAME:.metadata.name,'
@@ -1505,9 +1714,11 @@ def server_side_is_consolidation_mode() -> bool:
             text=True,
             check=False,
         )
-        # If we see a jobs controller cluster, consolidation is off.
+        # If we see a jobs controller cluster, consolidation is off. Match the
+        # table row: with SKYPILOT_DEBUG=1, the config dump can print
+        # 'sky-jobs-controller-' on stdout before the table.
         for line in result.stdout.splitlines():
-            if 'sky-jobs-controller-' in line:
+            if line.startswith('sky-jobs-controller-'):
                 return False
         # No controller cluster found. Check if managed jobs work (i.e.
         # consolidation mode is active) by checking if jobs queue succeeds.
@@ -1536,24 +1747,51 @@ def is_in_buildkite_env() -> bool:
 def get_available_gpus(default_gpu: str = 'T4',
                        infra: str = 'kubernetes',
                        count: int = 1) -> str:
-    """Get the available GPUs for K8s or Slurm."""
+    """Get the available GPUs for K8s or Slurm.
+
+    Returns the GPU on the last table row of `sky gpus list` that offers
+    `count`, or '' when no row does.
+
+    Raises:
+        RuntimeError: if `sky gpus list` exits non-zero, or prints that the
+            infra is not enabled (which it does with exit 0). An infra with
+            no GPUs exits 0 without that message, so neither case is an
+            empty inventory.
+    """
     try:
         prefix = ''
         env_file = pytest_config_file_override()
         if env_file is not None:
             prefix = f'{skypilot_config.ENV_VAR_GLOBAL_CONFIG}={env_file}'
-        command = f'{prefix} sky gpus list --infra {infra} | grep -A1 "^GPU" | grep " {count}" | tail -1 | awk "{{print \$1}}"'
+        command = f'{prefix} sky gpus list --infra {infra}'
         Test.echo_without_prefix(command)
         result = subprocess_utils.run(command,
                                       shell=True,
-                                      check=True,
+                                      check=False,
                                       capture_output=True,
                                       text=True)
-        gpu_name = result.stdout.strip()
-        return gpu_name
     except Exception as e:
         Test.echo_without_prefix(f'Error getting available GPUs: {e}')
         return default_gpu
+    if result.returncode != 0:
+        raise RuntimeError(f'`sky gpus list --infra {infra}` failed with exit '
+                           f'code {result.returncode}:\n'
+                           f'{result.stdout}{result.stderr}')
+    if 'is not enabled. To fix, run: sky check' in result.stdout:
+        raise RuntimeError(f'`sky gpus list --infra {infra}` reports the infra '
+                           f'as not enabled, so its GPUs cannot be listed:\n'
+                           f'{result.stdout}')
+    lines = result.stdout.splitlines()
+    rows = [
+        row for header, row in zip(lines, lines[1:])
+        if header.startswith('GPU') and f' {count}' in row
+    ]
+    if not rows:
+        Test.echo_without_prefix(
+            f'No GPU offering {count} in `sky gpus list --infra {infra}`:\n'
+            f'{result.stdout}{result.stderr}')
+        return ''
+    return rows[-1].split()[0]
 
 
 def get_enabled_cloud_storages() -> List[clouds.Cloud]:
@@ -1623,8 +1861,12 @@ def write_blob(file: BinaryIO, total_size: int):
 def wait_for_managed_job_status_sdk(job_name: Optional[str] = None,
                                     target_statuses: Optional[list] = None,
                                     timeout: int = 360,
-                                    job_id: Optional[int] = None) -> dict:
+                                    job_id: Optional[int] = None,
+                                    all_users: bool = False) -> dict:
     """Wait for a managed job to reach one of the target statuses.
+
+    ``all_users`` widens the query past the calling user. Only pass it when
+    the job under test is known to belong to someone else.
 
     Identify the job by ``job_id`` where possible: job names are not unique,
     so on a long-lived API server a name-based wait can match a terminal
@@ -1641,8 +1883,10 @@ def wait_for_managed_job_status_sdk(job_name: Optional[str] = None,
     while time.time() - start_time < timeout:
         jobs_list = sky.get(
             sky.jobs.queue_v2(refresh=False,
+                              all_users=all_users,
                               job_ids=None if job_id is None else [job_id],
-                              fields=['job_id', 'job_name', 'status']))[0]
+                              fields=['job_id', 'job_name', 'status'],
+                              include_counts=False))[0]
         if job_id is None:
             matches = [j for j in jobs_list if j['job_name'] == job_name]
         else:

@@ -1,10 +1,14 @@
-"""RunPod cloud adaptor."""
+"""RunPod cloud adaptor.
+
+Talks to the RunPod REST API v2 (https://api.runpod.io/v2). The ``runpod``
+SDK is only used to resolve the API key from ``~/.runpod/config.toml``.
+"""
 
 from importlib import metadata as import_lib_metadata
 import os
 import time
-from typing import Any, Dict, Iterable, Optional, Set, Tuple
-from urllib.parse import quote
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+import urllib.parse
 
 from packaging import version as version_lib
 
@@ -25,10 +29,21 @@ runpod = common.LazyImport(
 # Lazy imports
 requests = common.LazyImport('requests')
 
-_REST_BASE = 'https://rest.runpod.io/v1'
-_CATALOG_V2_BASE = 'https://api.runpod.io/v2/catalog'
+_REST_BASE = 'https://api.runpod.io/v2'
 _MAX_RETRIES = 3
-_TIMEOUT = 10
+# Pod creation can take well over 10s and a POST is not retried on timeout.
+_TIMEOUT = 30
+_RETRY_SLEEP_SECONDS = 1
+_MAX_RETRY_AFTER_SECONDS = 30
+# Repeating one of these after a lost response cannot leave a duplicate
+# resource behind. A POST is only repeated on 429, which RunPod returns before
+# processing the request.
+_IDEMPOTENT_METHODS = frozenset({'GET', 'PUT', 'DELETE'})
+
+
+_CATALOG_V2_BASE = f'{_REST_BASE}/catalog'
+_CATALOG_TIMEOUT = 10
+_SELF_TERMINATE_TIMEOUT = 10
 _MAX_POD_ID_LENGTH = 128
 _UNSAFE_POD_ID_CHARACTERS = frozenset('/\\?#')
 _GPU_AVAILABILITY_TTL_SECONDS = 20
@@ -38,7 +53,7 @@ _gpu_availability_cache: Dict[Tuple[str, int, str, Tuple[str, ...]],
                               Tuple[float, Set[str]]] = {}
 
 # RunPod's catalog instance names are shorter than the GPU identifiers used by
-# both the v1 and v2 APIs.
+# the RunPod APIs.
 GPU_NAME_MAP = {
     'MI300X': 'AMD Instinct MI300X OAM',
     'A100-80GB': 'NVIDIA A100 80GB PCIe',
@@ -84,6 +99,21 @@ GPU_NAME_MAP = {
 }
 
 
+class RunPodRestError(RuntimeError):
+    """A RunPod REST API call failed.
+
+    ``status_code`` is the HTTP status of the failed response, or None for
+    network errors.
+    """
+
+    def __init__(self, message: str, status_code: Optional[int] = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+    def is_auth_error(self) -> bool:
+        return self.status_code in (401, 403)
+
+
 def get_sdk_version_error() -> Optional[str]:
     """Return an actionable error when the RunPod SDK is not supported."""
     try:
@@ -105,10 +135,11 @@ def get_sdk_version_error() -> Optional[str]:
 
 
 def _get_api_key() -> str:
-    api_key = getattr(runpod, 'api_key', None)
+    api_key = getattr(runpod, 'api_key', None) or os.environ.get(
+        'RUNPOD_API_KEY')
     if not api_key:
-        # Fallback to env if SDK global not set
-        api_key = os.environ.get('RUNPOD_API_KEY')
+        ensure_api_key_configured()
+        api_key = getattr(runpod, 'api_key', None)
     if not api_key:
         raise RuntimeError(
             'RunPod API key is not set. Please set runpod.api_key '
@@ -117,23 +148,22 @@ def _get_api_key() -> str:
 
 
 def ensure_api_key_configured() -> None:
-    """Load the default RunPod credential into the SDK when needed."""
-    sdk = runpod.load_module()
-    if getattr(sdk, 'api_key', None):
-        return
-
-    credential_file = os.path.expanduser('~/.runpod/config.toml')
-    try:
-        with open(credential_file, 'rb') as credential_stream:
-            config = tomllib.load(credential_stream)
-    except FileNotFoundError:
-        return
-    except (OSError, TypeError, ValueError):
-        return
-
-    api_key = config.get('default', {}).get('api_key')
+    """Load the RunPod credential into the SDK when needed."""
+    api_key = os.environ.get('RUNPOD_API_KEY')
+    if not api_key:
+        credential_file = os.path.expanduser('~/.runpod/config.toml')
+        try:
+            with open(credential_file, 'rb') as credential_stream:
+                config = tomllib.load(credential_stream)
+        except (OSError, ValueError):
+            return
+        profile = config.get('default')
+        if isinstance(profile, dict):
+            api_key = profile.get('api_key')
     if isinstance(api_key, str) and api_key:
-        sdk.api_key = api_key
+        sdk = runpod.load_module()
+        if not getattr(sdk, 'api_key', None):
+            sdk.api_key = api_key
 
 
 def _catalog_v2_request(path: str, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -142,7 +172,7 @@ def _catalog_v2_request(path: str, params: Dict[str, Any]) -> Dict[str, Any]:
         f'{_CATALOG_V2_BASE}{path}',
         headers={'Authorization': f'Bearer {_get_api_key()}'},
         params=params,
-        timeout=_TIMEOUT)
+        timeout=_CATALOG_TIMEOUT)
     if response.status_code >= 400:
         raise RuntimeError('RunPod v2 catalog request failed with status '
                            f'{response.status_code}.')
@@ -213,7 +243,7 @@ def get_live_gpu_data_center_ids(
     if normalized_countries:
         params['countryCodes'] = ','.join(normalized_countries)
     try:
-        response = _catalog_v2_request(f'/gpus/{quote(gpu_type_id, safe="")}',
+        response = _catalog_v2_request(f'/gpus/{path_segment(gpu_type_id)}',
                                        params)
         available_data_centers = _data_center_ids_from_gpu_response(
             response, require_aggregate_availability=True)
@@ -295,14 +325,14 @@ def terminate_current_pod() -> None:
         raise RuntimeError(
             'RunPod self-termination requires RUNPOD_API_KEY to be set.')
 
-    url = f'{_REST_BASE}/pods/{quote(pod_id, safe="")}'
+    url = f'{_REST_BASE}/pods/{path_segment(pod_id)}'
     headers = {'Authorization': f'Bearer {api_key}'}
     for attempt in range(_MAX_RETRIES):
         try:
             response = requests.request('DELETE',
                                         url,
                                         headers=headers,
-                                        timeout=_TIMEOUT)
+                                        timeout=_SELF_TERMINATE_TIMEOUT)
         except (requests.ConnectionError, requests.Timeout):
             if attempt == _MAX_RETRIES - 1:
                 raise RuntimeError(
@@ -316,7 +346,7 @@ def terminate_current_pod() -> None:
             ) from None
 
         status_code = response.status_code
-        if 200 <= status_code < 300 or status_code in (404, 410):
+        if 200 <= status_code < 300 or status_code == 404:
             return None
         if status_code == 429 or 500 <= status_code < 600:
             if attempt == _MAX_RETRIES - 1:
@@ -328,10 +358,48 @@ def terminate_current_pod() -> None:
                            f'{status_code}.')
 
 
+def path_segment(value: str) -> str:
+    """URL-encodes a path segment (e.g. a GPU id containing spaces)."""
+    return urllib.parse.quote(value, safe='')
+
+
+def _retry_after_seconds(resp: Any) -> float:
+    headers = getattr(resp, 'headers', None) or {}
+    retry_after = headers.get('Retry-After')
+    if retry_after is None:
+        return _RETRY_SLEEP_SECONDS
+    try:
+        return max(0, min(float(retry_after), _MAX_RETRY_AFTER_SECONDS))
+    except ValueError:
+        return _RETRY_SLEEP_SECONDS
+
+
 def rest_request(method: str,
                  path: str,
-                 json: Optional[Dict[str, Any]] = None) -> Any:
+                 json: Optional[Dict[str, Any]] = None,
+                 params: Optional[Dict[str, Any]] = None) -> Any:
+    """Sends a request to the RunPod REST API v2.
+
+    Args:
+        method: HTTP method.
+        path: Path below the v2 base URL, e.g. '/pods'.
+        json: JSON body.
+        params: Query parameters.
+
+    Returns:
+        The decoded JSON body, the raw text if it is not JSON, or None for
+        an empty body (e.g. 204 No Content).
+
+    Idempotent methods (GET, PUT, DELETE) are retried on network errors, 5xx
+    and 429. A POST is retried on 429 only, so a create whose response was
+    lost is never repeated.
+
+    Raises:
+        RunPodRestError: on a 4xx response, on a failed POST, or after
+            exhausting retries.
+    """
     url = f'{_REST_BASE}{path}'
+    idempotent = method.upper() in _IDEMPOTENT_METHODS
     headers = {
         'Authorization': f'Bearer {_get_api_key()}',
         'Content-Type': 'application/json',
@@ -344,26 +412,31 @@ def rest_request(method: str,
                                     url,
                                     headers=headers,
                                     json=json,
+                                    params=params,
                                     timeout=_TIMEOUT)
-        except Exception as e:  # pylint: disable=broad-except
+        except (requests.ConnectionError, requests.Timeout):
             # Retry on transient network errors
-            if attempt >= _MAX_RETRIES:
-                raise RuntimeError(f'RunPod REST network error: {e}') from e
-            time.sleep(1)
+            if not idempotent or attempt >= _MAX_RETRIES:
+                raise RunPodRestError('RunPod REST network error.') from None
+            time.sleep(_RETRY_SLEEP_SECONDS)
             continue
+        except requests.RequestException:
+            raise RunPodRestError('RunPod REST request error.') from None
 
         # Retry on 5xx and 429
-        if resp.status_code >= 500 or resp.status_code == 429:
+        if resp.status_code == 429 or (resp.status_code >= 500 and idempotent):
             if attempt >= _MAX_RETRIES:
-                raise RuntimeError(
-                    f'RunPod REST error {resp.status_code}: {resp.text}')
-            time.sleep(1)
+                raise RunPodRestError(
+                    f'RunPod REST error {resp.status_code} for {method} {path}.',
+                    status_code=resp.status_code)
+            time.sleep(_retry_after_seconds(resp))
             continue
 
         if resp.status_code >= 400:
             # Non-retryable client error
-            raise RuntimeError(
-                f'RunPod REST error {resp.status_code}: {resp.text}')
+            raise RunPodRestError(
+                f'RunPod REST error {resp.status_code} for {method} {path}.',
+                status_code=resp.status_code)
 
         if resp.text:
             try:
@@ -371,3 +444,25 @@ def rest_request(method: str,
             except Exception:  # pylint: disable=broad-except
                 return resp.text
         return None
+
+
+def rest_list(path: str, key: str) -> List[Dict[str, Any]]:
+    """Lists a v2 collection, following cursor pagination.
+
+    Args:
+        path: Collection path, e.g. '/pods'.
+        key: Name of the array in the response, e.g. 'pods'.
+    """
+    items: List[Dict[str, Any]] = []
+    cursor: Optional[str] = None
+    while True:
+        params = {'cursor': cursor} if cursor else None
+        resp = rest_request('GET', path, params=params)
+        if not isinstance(resp, dict):
+            raise RunPodRestError(
+                f'Unexpected RunPod response for GET {path}.')
+        items.extend(resp.get(key) or [])
+        pagination = resp.get('pagination') or {}
+        cursor = pagination.get('nextCursor')
+        if not pagination.get('hasNextPage') or not cursor:
+            return items

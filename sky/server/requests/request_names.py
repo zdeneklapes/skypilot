@@ -29,6 +29,7 @@ class RequestName(str, enum.Enum):
     CLUSTER_START = 'start'
     CLUSTER_AUTOSTOP = 'autostop'
     CLUSTER_QUEUE = 'queue'
+    CLUSTER_JOB_SPEC = 'cluster_job_spec'
     CLUSTER_JOB_STATUS = 'job_status'
     CLUSTER_JOB_CANCEL = 'cancel'
     CLUSTER_JOB_LOGS = 'logs'
@@ -103,6 +104,7 @@ class RequestName(str, enum.Enum):
     REQUEST_DAEMON_AUTODOWN = 'autodown-reconciler'
     REQUEST_DAEMON_RUNPOD_CATALOG_REFRESH = 'runpod-catalog-refresh'
     REQUEST_DAEMON_VAST_CATALOG_REFRESH = 'vast-catalog-refresh'
+    REQUEST_DAEMON_LAUNCH_METRICS = 'launch-metrics'
 
     def __repr__(self):
         return self.value

@@ -39,6 +39,16 @@ spec:
   template:
     metadata:
       annotations:
+        {{- if include "skypilot.upstreamAuthEnabled" . | trim | eq "true" }}
+        # Roll the pods when the ingress shared secret changes, so the API
+        # server picks up the value the ingress now sends.
+        checksum/upstream-secret: {{ include "skypilot.ingressUpstreamSecretValue" . | sha256sum }}
+        {{- else if include "skypilot.externalProxyInlineSecret" . | trim }}
+        # Same for a literal auth.externalProxy.upstreamSecret. A Secret you
+        # manage yourself (upstreamSecretName) cannot be tracked here: restart
+        # the API server after rotating it.
+        checksum/upstream-secret: {{ include "skypilot.externalProxyInlineSecret" . | trim | sha256sum }}
+        {{- end }}
         {{- if and .Values.apiService.metrics.enabled .Values.prometheus.useDedicatedScrapeConfig }}
         skypilot.co/scrape: "true"
         skypilot.co/path: "/metrics"
@@ -128,6 +138,17 @@ spec:
         - name: SKYPILOT_INGRESS_BASIC_AUTH_ENABLED
           value: "true"
         {{- end }}
+        {{- if include "skypilot.serverTrustedProxyCheckEnabled" . | trim | eq "true" }}
+        # Shared secret with the ingress or the external proxy. When set, the
+        # API server rejects requests that bypassed it. The reference is not
+        # optional (the Kubernetes default), so a missing Secret or key keeps
+        # the pod from starting instead of silently turning the check off.
+        - name: SKYPILOT_SERVER_TRUSTED_PROXY_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "skypilot.trustedProxySecretRefName" . }}
+              key: secret
+        {{- end }}
         {{- if .Values.gcpCredentials.enabled }}
         - name: GOOGLE_APPLICATION_CREDENTIALS
           value: /root/gcp-cred.json
@@ -197,6 +218,21 @@ spec:
             resourceFieldRef:
               containerName: skypilot-api
               resource: requests.memory
+        {{- $apiResources := default dict .Values.apiService.resources }}
+        {{- if hasKey (default dict $apiResources.limits) "ephemeral-storage" }}
+        - name: SKYPILOT_POD_EPHEMERAL_STORAGE_BYTES_LIMIT
+          valueFrom:
+            resourceFieldRef:
+              containerName: skypilot-api
+              resource: limits.ephemeral-storage
+        {{- end }}
+        {{- if hasKey (default dict $apiResources.requests) "ephemeral-storage" }}
+        - name: SKYPILOT_POD_EPHEMERAL_STORAGE_BYTES_REQUEST
+          valueFrom:
+            resourceFieldRef:
+              containerName: skypilot-api
+              resource: requests.ephemeral-storage
+        {{- end }}
         {{- if not $podIpInExtraEnvs }}
         - name: POD_IP
           valueFrom:
@@ -287,7 +323,7 @@ spec:
           # also write server stdout/stderr to a per-pod, per-boot file under
           # <dir>/<HOSTNAME>/server-<UTC_ISO>.log. Survives local logrotate
           # (copytruncate) and pod restarts; placing $HOSTNAME in the path
-          # keeps replicas from clobbering each other when the dir is shared
+          # keeps pods from clobbering each other when the dir is shared
           # (RWX) storage. Mirroring is opportunistic — if directory creation
           # fails (RO mount, permissions, NFS blip) we log a warning and
           # carry on rather than crash-loop the API server pod.
@@ -348,7 +384,7 @@ spec:
           successThreshold: 3
           {{- else }}
           # For fast startup, just serve when healthz check passes. There is no
-          # other replica to serve requests anyway.
+          # other pod to serve requests anyway.
           successThreshold: 1
           {{- end }}
           {{- end }}
@@ -385,7 +421,7 @@ spec:
         {{- end }}
         - name: skypilot-config
           mountPath: /var/skypilot/config
-        {{- if or .Values.auth.externalProxy.enabled (eq (include "skypilot.ingressOAuthEnabled" .) "true") }}
+        {{- if include "skypilot.serverConfigEnabled" . | trim | eq "true" }}
         - name: skypilot-server-config
           mountPath: /root/.sky/.server.yaml
           subPath: server.yaml
@@ -481,10 +517,16 @@ spec:
         # Warn if logrotate is missing in the image and keep the sidecar running
         args:
         - |
+          # The shell is PID 1, which ignores SIGTERM without a handler, so
+          # without this trap every pod shutdown waits out
+          # terminationGracePeriodSeconds. Each command runs in the background
+          # so `wait` returns as soon as the signal arrives. An interrupted
+          # copytruncate leaves server.log intact; only server.log.1 is partial.
+          trap 'exit 0' TERM INT
           if ! command -v logrotate >/dev/null 2>&1; then
             echo "warning: logrotate not found; skipping log retention" >&2
             while true; do
-              sleep 3600
+              sleep 3600 & wait $!
             done
           fi
           set -x
@@ -498,8 +540,8 @@ spec:
           }
           EOF
           while true; do
-            logrotate -s /var/lib/logrotate/status /etc/logrotate.conf
-            sleep 60;
+            logrotate -s /var/lib/logrotate/status /etc/logrotate.conf & wait $!
+            sleep 60 & wait $!
           done
         volumeMounts:
         {{- if and $statePersist (eq .Values.apiService.upgradeStrategy "RollingUpdate") }}
@@ -865,7 +907,7 @@ spec:
       - name: skypilot-config
         configMap:
           name: {{ $fullName }}-config
-      {{- if or .Values.auth.externalProxy.enabled (eq (include "skypilot.ingressOAuthEnabled" .) "true") }}
+      {{- if include "skypilot.serverConfigEnabled" . | trim | eq "true" }}
       - name: skypilot-server-config
         configMap:
           name: {{ $fullName }}-server-config
@@ -902,4 +944,10 @@ spec:
           labelSelector:
             matchLabels:
               app: {{ $fullName }}-api
+          {{- if semverCompare ">=1.27-0" .Capabilities.KubeVersion.Version }}
+          # Count only pods of the same ReplicaSet so outgoing pods do not skew a rollout.
+          # Enabled by default from Kubernetes 1.27; older API servers drop or reject it.
+          matchLabelKeys:
+            - pod-template-hash
+          {{- end }}
       {{- end }}

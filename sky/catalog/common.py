@@ -166,33 +166,37 @@ class LazyDataFrame:
     def __init__(self, filename: str, update_if_stale_func: Callable[[], bool]):
         self._filename = filename
         self._df: Optional['pd.DataFrame'] = None
-        self._loaded_mtime_ns: Optional[int] = None
+        # mtime of the file when self._df was read. Another process (e.g.
+        # another API server worker) may replace the file on disk; comparing
+        # the mtime makes every process pick up the new copy, not only the
+        # one that downloaded it.
+        self._df_mtime: Optional[int] = None
         self._update_if_stale_func = update_if_stale_func
+
+    def _file_mtime(self) -> Optional[int]:
+        try:
+            return os.stat(self._filename).st_mtime_ns
+        except OSError:
+            return None
 
     @annotations.lru_cache(scope='request')
     def _load_df(self) -> 'pd.DataFrame':
-        # A catalog may be refreshed by a separate process (for example the
-        # RunPod refresh daemon).  Track the file identity so an atomic
-        # replacement is picked up even when the catalog is deliberately
-        # marked as locally managed and therefore does not use the hosted
-        # catalog updater.
-        try:
-            loaded_mtime_ns = os.stat(self._filename).st_mtime_ns
-        except FileNotFoundError:
-            loaded_mtime_ns = None
-        externally_replaced = (self._df is not None and
-                               loaded_mtime_ns != self._loaded_mtime_ns)
-        if (self._update_if_stale_func() or self._df is None or
-                externally_replaced):
+        updated = self._update_if_stale_func()
+        mtime = self._file_mtime()
+        if updated or self._df is None or mtime != self._df_mtime:
             try:
-                self._df = pd.read_csv(self._filename)
+                # A catalog whose rows all lack a GPU has an empty
+                # AcceleratorName column, which pandas reads as float. The
+                # .str filters on that column then raise AttributeError.
+                self._df = pd.read_csv(self._filename,
+                                       dtype={'AcceleratorName': str})
+                self._df_mtime = mtime
             except Exception as e:  # pylint: disable=broad-except
                 # As users can manually modify the catalog, read_csv can fail.
                 logger.error(f'Failed to read {self._filename}. '
                              'To fix: delete the csv file and try again.')
                 with ux_utils.print_exception_no_traceback():
                     raise e
-            self._loaded_mtime_ns = os.stat(self._filename).st_mtime_ns
         return self._df
 
     def __getattr__(self, name: str):

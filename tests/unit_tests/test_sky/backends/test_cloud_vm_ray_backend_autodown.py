@@ -30,6 +30,8 @@ from sky.utils.db import db_utils
 def fresh_state_db(tmp_path, monkeypatch):
     monkeypatch.setenv(constants.SKY_RUNTIME_DIR_ENV_VAR_KEY, str(tmp_path))
     monkeypatch.setenv('SKYPILOT_ENABLE_GRPC', '1')
+    monkeypatch.setattr(clouds.AWS, 'get_user_identities',
+                        classmethod(lambda cls: None))
     monkeypatch.setattr(locks, 'SKY_LOCKS_DIR', str(tmp_path / 'locks'))
     manager = db_utils.DatabaseManager(
         'state',

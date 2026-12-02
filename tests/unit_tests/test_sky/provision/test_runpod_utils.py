@@ -1,10 +1,9 @@
 """Unit tests for sky.provision.runpod.utils."""
 from unittest import mock
-from unittest.mock import MagicMock
-from unittest.mock import patch
 
 import pytest
 
+from sky.adaptors import runpod
 from sky.provision.runpod import utils as runpod_utils
 from sky.utils import resources_utils
 
@@ -28,128 +27,102 @@ def _launch_runpod(network_tier: resources_utils.NetworkTier,
     )
 
 
+def test_spot_best_network_tier_passes_bandwidth_requirements(fake_rest):
+    """Keep the GraphQL bandwidth constraint for spot launches."""
+    fake_rest({('GET', '/catalog/gpus/NVIDIA%20A100%2080GB%20PCIe'):
+                   {'memory': 80}})
+    with mock.patch.object(runpod_utils.runpod_commands, 'create_spot_pod',
+                           return_value={'id': 'pod-id'}) as create_spot:
+        assert _launch_runpod(resources_utils.NetworkTier.BEST,
+                              preemptible=True) == 'pod-id'
+
+    assert create_spot.call_args.kwargs['min_download'] == 1000
+    assert create_spot.call_args.kwargs['min_upload'] == 1000
+
+
+def test_on_demand_best_network_tier_rejected_before_provider_calls(fake_rest):
+    """Reject an unsupported bandwidth floor before creating resources."""
+    rest = fake_rest({})
+    with pytest.raises(ValueError, match='requires a spot pod'):
+        _launch_runpod(resources_utils.NetworkTier.BEST)
+    assert not rest.calls
+
+
 @pytest.mark.parametrize('preemptible', [False, True])
-def test_launch_best_network_tier_passes_bandwidth_requirements(preemptible):
-    """Pass the configured bandwidth floor to both RunPod launch APIs."""
-    with patch('sky.provision.runpod.utils.runpod_sdk', new=MagicMock(
-    )) as mock_sdk, patch(
-            'sky.provision.runpod.utils.runpod.get_sdk_version_error',
-            return_value=None
-    ), patch('sky.provision.runpod.utils.runpod_commands.create_spot_pod',
-             return_value={'id': 'pod-id'}) as create_spot_pod, patch(
-                 'sky.provision.runpod.utils._rest_launchable_data_center_ids',
-                 return_value={'US-CA-2'}), patch(
-                     'sky.adaptors.runpod.get_live_gpu_data_center_ids',
-                     return_value={'US-CA-2'}), patch(
-                         'sky.provision.runpod.utils._create_pod_via_rest',
-                         return_value={'id': 'pod-id'}) as create_rest_pod:
-        mock_sdk.get_gpu.return_value = {'memoryInGb': 80}
-        mock_sdk.create_pod.return_value = {'id': 'pod-id'}
-
-        assert (_launch_runpod(resources_utils.NetworkTier.BEST,
-                               preemptible=preemptible) == 'pod-id')
-
-    if preemptible:
-        create_kwargs = create_spot_pod.call_args.kwargs
-        assert create_kwargs['min_download'] == 1000
-        assert create_kwargs['min_upload'] == 1000
-    else:
-        create_params = create_rest_pod.call_args.args[0]
-        assert create_params['minDownloadMbps'] == 1000
-        assert create_params['minUploadMbps'] == 1000
+def test_launch_rejects_data_center_without_gpu_capacity(
+        fake_rest, monkeypatch, preemptible):
+    """Reject the selected zone before creation when it has no live stock."""
+    rest = fake_rest({})
+    monkeypatch.setattr(runpod, 'get_live_gpu_data_center_ids',
+                        lambda *args, **kwargs: {'US-NY-1'})
+    with pytest.raises(RuntimeError, match='No .* capacity'):
+        _launch_runpod(resources_utils.NetworkTier.STANDARD, preemptible)
+    assert not rest.calls
 
 
-def test_launch_standard_network_tier_omits_bandwidth_requirements():
-    """Ensure standard launches omit marketplace bandwidth requirements."""
-    with patch('sky.provision.runpod.utils.runpod_sdk', new=MagicMock(
-    )) as mock_sdk, patch(
-            'sky.provision.runpod.utils.runpod.get_sdk_version_error',
-            return_value=None), patch(
-                'sky.provision.runpod.utils._rest_launchable_data_center_ids',
-                return_value={'US-CA-2'}), patch(
-                    'sky.adaptors.runpod.get_live_gpu_data_center_ids',
-                    return_value={'US-CA-2'}), patch(
-                        'sky.provision.runpod.utils._create_pod_via_rest',
-                        return_value={'id': 'pod-id'}) as create_rest_pod:
-        mock_sdk.get_gpu.return_value = {'memoryInGb': 80}
-        mock_sdk.create_pod.return_value = {'id': 'pod-id'}
-
+def test_launch_rejects_unsupported_sdk_version(monkeypatch):
+    """Reject launch before provisioning when the RunPod SDK is too old."""
+    monkeypatch.setattr(runpod, 'get_sdk_version_error',
+                        lambda: 'RunPod SDK 1.7.9 is too old. Use 1.7.10.')
+    with pytest.raises(RuntimeError, match='1.7.10'):
         _launch_runpod(resources_utils.NetworkTier.STANDARD)
 
-    create_params = create_rest_pod.call_args.args[0]
-    assert 'minDownloadMbps' not in create_params
-    assert 'minUploadMbps' not in create_params
 
-
-def test_spot_launch_rejects_data_center_without_gpu_capacity():
-    """Reject a spot pod before creation when its selected zone lacks stock."""
-    with patch('sky.provision.runpod.utils.runpod_sdk', new=MagicMock(
-    )) as mock_sdk, patch(
-            'sky.provision.runpod.utils.runpod.get_sdk_version_error',
-            return_value=None
-    ), patch('sky.provision.runpod.utils._rest_launchable_data_center_ids',
-             return_value=set()), patch(
-                 'sky.adaptors.runpod.get_live_gpu_data_center_ids',
-                 return_value={'US-NY-1'}
-             ), patch(
-                 'sky.provision.runpod.utils.runpod_commands.create_spot_pod',
-                 return_value={'id': 'pod-id'}) as create_spot_pod:
-        mock_sdk.get_gpu.return_value = {'memoryInGb': 80}
-
-        with pytest.raises(RuntimeError, match='No .* capacity'):
-            _launch_runpod(resources_utils.NetworkTier.STANDARD,
-                           preemptible=True)
-
-    create_spot_pod.assert_not_called()
-
-
-def test_on_demand_launch_rejects_data_center_without_gpu_capacity():
-    """Reject an on-demand REST create before posting an unstocked zone."""
-    params = {
-        'name': 'test-pod',
-        'image_name': 'runpod/base:1.0.2-ubuntu2204',
-        'container_disk_in_gb': 50,
-        'ports': '22/tcp',
-        'support_public_ip': True,
-        'cloud_type': 'SECURE',
-        'gpu_type_id': 'NVIDIA A40',
-        'gpu_count': 1,
-        'min_vcpu_count': 4,
-        'min_memory_in_gb': 48,
-        'data_center_id': 'OC-AU-1',
-        'country_code': 'AU',
-    }
-    with patch('sky.provision.runpod.utils._rest_launchable_data_center_ids',
-               return_value={'OC-AU-1'}), patch(
-                   'sky.adaptors.runpod.get_live_gpu_data_center_ids',
-                   return_value=set()):
-        with pytest.raises(RuntimeError, match='No NVIDIA A40 capacity'):
-            runpod_utils._rest_pod_create_params(params, 'echo bootstrap')
-
-
-def test_launch_rejects_unsupported_sdk_version():
-    """Reject launch before provisioning when the RunPod SDK is too old."""
-    with patch('sky.provision.runpod.utils.runpod.get_sdk_version_error',
-               return_value=('RunPod SDK 1.7.9 is too old. Install '
-                             '"runpod>=1.7.10".')):
-
-        with pytest.raises(RuntimeError, match='runpod>=1.7.10'):
-            _launch_runpod(resources_utils.NetworkTier.BEST)
-
-
-def test_rest_create_error_does_not_expose_provider_response_body():
-    """Ensure RunPod REST failures do not expose secrets echoed by the API."""
-    response = MagicMock(ok=False, status_code=400)
+def test_rest_create_error_does_not_expose_provider_response_body(monkeypatch):
+    """Keep echoed credentials out of failures from the v2 API."""
+    response = mock.Mock(status_code=400)
     response.text = 'Authorization: Bearer secret-token'
-
-    with patch('sky.adaptors.runpod.ensure_api_key_configured'), patch(
-            'sky.provision.runpod.utils.requests.post', return_value=response):
-        with pytest.raises(RuntimeError) as exc_info:
-            runpod_utils._create_pod_via_rest({'name': 'test-pod'})
-
-    assert '400' in str(exc_info.value)
+    monkeypatch.setattr(runpod, '_get_api_key', lambda: 'key')
+    request = mock.Mock(return_value=response)
+    monkeypatch.setattr(runpod.requests, 'request', request)
+    with pytest.raises(runpod.RunPodRestError, match='400') as exc_info:
+        runpod.rest_request('POST', '/pods', json={'name': 'test-pod'})
     assert 'secret-token' not in str(exc_info.value)
-    assert response.text not in str(exc_info.value)
+    assert request.call_args.args[1] == 'https://api.runpod.io/v2/pods'
+
+
+class _FakeRest:
+    """Records REST calls and serves canned responses keyed by (method, path).
+
+    Paths are matched exactly, so list endpoints ('/pods', '/templates') must
+    be seeded with the full v2 list response including ``pagination``.
+    """
+
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls = []
+
+    def __call__(self, method, path, json=None, params=None):
+        self.calls.append((method, path, json, params))
+        try:
+            return self.responses[(method, path)]
+        except KeyError as e:
+            raise AssertionError(f'Unexpected call {method} {path}') from e
+
+
+def _list_response(key, items):
+    return {
+        key: items,
+        'pagination': {
+            'nextCursor': None,
+            'hasNextPage': False
+        }
+    }
+
+
+@pytest.fixture
+def fake_rest(monkeypatch):
+
+    monkeypatch.setattr(runpod, 'get_sdk_version_error', lambda: None)
+    monkeypatch.setattr(runpod, 'get_live_gpu_data_center_ids',
+                        lambda *args, **kwargs: None)
+
+    def _install(responses):
+        rest = _FakeRest(responses)
+        monkeypatch.setattr(runpod, 'rest_request', rest)
+        return rest
+
+    return _install
 
 
 class TestCreateTemplateForDockerLogin:
@@ -164,66 +137,380 @@ class TestCreateTemplateForDockerLogin:
         assert image == 'my-org/my-image:tag'
         assert template_id is None
 
-    def test_docker_login_config_passes_formatted_image_to_create_template(
-            self):
+    def test_docker_login_config_creates_registry_and_template(self, fake_rest):
         """Regression test for #9546.
 
-        create_template must receive the fully-qualified image name, not None.
-        Passing None caused Python to serialize it as the literal string "None"
-        in the GraphQL mutation (imageName: "None"), which the RunPod API now
-        rejects as an invalid image name.
+        The template must be created with the fully-qualified image name, not
+        None.
         """
-        mock_auth_resp = {'id': 'auth-id-123'}
-        mock_template_resp = {'id': 'template-id-456'}
+        rest = fake_rest({
+            ('POST', '/registries'): {
+                'id': 'auth-id-123'
+            },
+            ('POST', '/templates'): {
+                'id': 'template-id-456'
+            },
+        })
 
-        with patch('sky.provision.runpod.utils.runpod_sdk',
-                   new=MagicMock()) as mock_runpod:
-            mock_runpod.create_container_registry_auth.return_value = (
-                mock_auth_resp)
-            mock_runpod.create_template.return_value = mock_template_resp
-
-            image, template_id = (
-                runpod_utils._create_template_for_docker_login(
-                    cluster_name='test-cluster',
-                    image_name='my-org/my-image:tag',
-                    docker_login_config={
-                        'username': 'user',
-                        'password': 'pass',
-                        'server': 'ghcr.io',
-                    },
-                ))
+        image, template_id = runpod_utils._create_template_for_docker_login(
+            cluster_name='test-cluster',
+            image_name='my-org/my-image:tag',
+            docker_login_config={
+                'username': 'user',
+                'password': 'pass',
+                'server': 'ghcr.io',
+            },
+        )
 
         assert image == 'ghcr.io/my-org/my-image:tag'
         assert template_id == 'template-id-456'
+        registry_body = rest.calls[0][2]
+        assert registry_body == {
+            'name': 'test-cluster-registry-auth',
+            'username': 'user',
+            'password': 'pass',
+        }
+        template_body = rest.calls[1][2]
+        assert template_body['name'] == 'test-cluster-docker-login-template'
+        assert template_body['image'] == 'ghcr.io/my-org/my-image:tag'
+        assert template_body['registry'] == 'auth-id-123'
 
-        # The critical assertion: create_template must not receive None or
-        # the string "None" as image_name.
-        mock_runpod.create_template.assert_called_once_with(
-            name=mock.ANY,
+    def test_image_already_has_server_prefix_not_doubled(self, fake_rest):
+        fake_rest({
+            ('POST', '/registries'): {
+                'id': 'auth-id-123'
+            },
+            ('POST', '/templates'): {
+                'id': 'template-id-456'
+            },
+        })
+
+        image, _ = runpod_utils._create_template_for_docker_login(
+            cluster_name='test-cluster',
             image_name='ghcr.io/my-org/my-image:tag',
-            registry_auth_id='auth-id-123',
+            docker_login_config={
+                'username': 'user',
+                'password': 'pass',
+                'server': 'ghcr.io',
+            },
         )
-
-    def test_image_already_has_server_prefix_not_doubled(self):
-        """Preserve an image whose registry host already matches the login."""
-        mock_auth_resp = {'id': 'auth-id-123'}
-        mock_template_resp = {'id': 'template-id-456'}
-
-        with patch('sky.provision.runpod.utils.runpod_sdk',
-                   new=MagicMock()) as mock_runpod:
-            mock_runpod.create_container_registry_auth.return_value = (
-                mock_auth_resp)
-            mock_runpod.create_template.return_value = mock_template_resp
-
-            image, _ = runpod_utils._create_template_for_docker_login(
-                cluster_name='test-cluster',
-                image_name='ghcr.io/my-org/my-image:tag',
-                docker_login_config={
-                    'username': 'user',
-                    'password': 'pass',
-                    'server': 'ghcr.io',
-                },
-            )
 
         # Server prefix should not be doubled.
         assert image == 'ghcr.io/my-org/my-image:tag'
+
+
+class TestListInstances:
+
+    def test_running_pod_exposes_ssh_and_ports(self, fake_rest):
+        fake_rest({
+            ('GET', '/pods'): _list_response('pods', [{
+                'id': 'pod1',
+                'name': 'c-head',
+                'status': 'RUNNING',
+                'gpu': {
+                    'id': 'NVIDIA GeForce RTX 4090',
+                    'count': 1,
+                    'vcpuCount': 16,
+                    'memory': 64,
+                },
+                'ssh': {
+                    'proxy': {
+                        'host': 'ssh.runpod.io',
+                        'port': 22
+                    },
+                    'direct': {
+                        'host': '1.2.3.4',
+                        'port': 34446
+                    },
+                },
+                'runtime': {
+                    'ports': [
+                        {
+                            'private': 22,
+                            'public': 34446,
+                            'type': 'tcp',
+                            'ip': '1.2.3.4'
+                        },
+                        {
+                            'private': 8265,
+                            'public': None,
+                            'type': 'http',
+                            'ip': None
+                        },
+                        {
+                            'private': 8080,
+                            'public': 40000,
+                            'type': 'tcp',
+                            'ip': '1.2.3.4'
+                        },
+                    ]
+                },
+            }]),
+        })
+
+        instances = runpod_utils.list_instances()
+
+        assert instances == {
+            'pod1': {
+                'status': 'RUNNING',
+                'name': 'c-head',
+                'vcpu_count': 16,
+                'external_ip': '1.2.3.4',
+                'ssh_port': 34446,
+                'port2endpoint': {
+                    22: {
+                        'host': '1.2.3.4',
+                        'port': 34446
+                    },
+                    8080: {
+                        'host': '1.2.3.4',
+                        'port': 40000
+                    },
+                },
+            }
+        }
+
+    def test_pending_pod_has_no_ssh_port(self, fake_rest):
+        fake_rest({
+            ('GET', '/pods'): _list_response('pods', [{
+                'id': 'pod1',
+                'name': 'c-head',
+                'status': 'PROVISIONING',
+                'cpu': {
+                    'id': 'cpu5c',
+                    'vcpuCount': 4,
+                    'memory': 8
+                },
+                'ssh': {
+                    'proxy': None,
+                    'direct': None
+                },
+                'runtime': None,
+            }]),
+        })
+
+        instances = runpod_utils.list_instances()
+
+        assert instances['pod1']['status'] == 'PROVISIONING'
+        assert instances['pod1']['vcpu_count'] == 4
+        assert 'ssh_port' not in instances['pod1']
+        assert instances['pod1']['port2endpoint'] == {}
+
+    def test_running_pod_without_direct_ssh_uses_runtime_port(self, fake_rest):
+        fake_rest({
+            ('GET', '/pods'): _list_response('pods', [{
+                'id': 'pod1',
+                'name': 'c-head',
+                'status': 'RUNNING',
+                'ssh': {
+                    'proxy': None,
+                    'direct': None
+                },
+                'runtime': {
+                    'ports': [{
+                        'private': 22,
+                        'public': 30000,
+                        'type': 'tcp',
+                        'ip': '5.6.7.8'
+                    }]
+                },
+            }]),
+        })
+
+        instances = runpod_utils.list_instances()
+
+        assert instances['pod1']['external_ip'] == '5.6.7.8'
+        assert instances['pod1']['ssh_port'] == 30000
+
+
+class TestLaunch:
+
+    _COMMON_KWARGS = dict(
+        cluster_name='c',
+        node_type='head',
+        region='US',
+        zone='US-TX-3,US-KS-2',
+        disk_size=50,
+        image_name='runpod/base:1.0.2-ubuntu2204',
+        ports=[8080],
+        public_key='ssh-ed25519 AAAA',
+        preemptible=False,
+        bid_per_gpu=0.0,
+        docker_login_config=None,
+    )
+
+    def test_gpu_pod_body(self, fake_rest):
+        rest = fake_rest({
+            ('GET', '/catalog/gpus/NVIDIA%20GeForce%20RTX%204090'): {
+                'id': 'NVIDIA GeForce RTX 4090',
+                'memory': 24,
+            },
+            ('POST', '/pods'): {
+                'id': 'new-pod'
+            },
+        })
+
+        instance_id = runpod_utils.launch(instance_type='2x_RTX4090_SECURE',
+                                          **self._COMMON_KWARGS)
+
+        assert instance_id == 'new-pod'
+        body = rest.calls[-1][2]
+        assert body['name'] == 'c-head'
+        assert body['image'] == 'runpod/base:1.0.2-ubuntu2204'
+        assert body['disk'] == 50
+        assert body['cloud'] == 'SECURE'
+        assert body['dataCenterIds'] == ['US-TX-3', 'US-KS-2']
+        assert body['startSsh'] is True
+        assert body['ports'] == ['22/tcp', '8080/tcp']
+        assert body['gpu'] == {
+            'id': 'NVIDIA GeForce RTX 4090',
+            'count': 2,
+            'minVcpuCountPerGpu': 4,
+            'minRamPerGpu': 24,
+        }
+        assert 'cpu' not in body
+        assert 'templateId' not in body
+        assert 'mounts' not in body
+        assert body['entrypoint'] == ['bash', '-c']
+        assert body['cmd'][0].startswith('echo ')
+
+    def test_cpu_pod_body_with_network_volume(self, fake_rest):
+        rest = fake_rest({('POST', '/pods'): {'id': 'new-pod'}})
+
+        runpod_utils.launch(instance_type='cpu5c-4-8',
+                            network_volume_id='vol1',
+                            volume_mount_path='/data',
+                            **self._COMMON_KWARGS)
+
+        body = rest.calls[-1][2]
+        assert body['cpu'] == {'id': 'cpu5c', 'vcpuCount': 4}
+        assert 'gpu' not in body
+        assert 'cloud' not in body
+        assert body['mounts'] == {
+            'network': [{
+                'volumeId': 'vol1',
+                'path': '/data'
+            }]
+        }
+
+    def test_docker_login_uses_template(self, fake_rest):
+        rest = fake_rest({
+            ('POST', '/registries'): {
+                'id': 'auth1'
+            },
+            ('POST', '/templates'): {
+                'id': 'tpl1'
+            },
+            ('POST', '/pods'): {
+                'id': 'new-pod'
+            },
+        })
+        kwargs = dict(self._COMMON_KWARGS,
+                      docker_login_config={
+                          'username': 'u',
+                          'password': 'p',
+                          'server': 'ghcr.io',
+                      })
+
+        runpod_utils.launch(instance_type='cpu5c-4-8', **kwargs)
+
+        body = rest.calls[-1][2]
+        assert body['templateId'] == 'tpl1'
+        assert body['image'] == 'ghcr.io/runpod/base:1.0.2-ubuntu2204'
+
+    def test_spot_pod_uses_graphql_path(self, fake_rest):
+        fake_rest({
+            ('GET', '/catalog/gpus/NVIDIA%20GeForce%20RTX%204090'): {
+                'memory': 24
+            },
+        })
+        kwargs = dict(self._COMMON_KWARGS, preemptible=True, bid_per_gpu=0.3)
+
+        with mock.patch.object(runpod_utils.runpod_commands,
+                               'create_spot_pod',
+                               return_value={'id': 'spot-pod'}) as spot:
+            instance_id = runpod_utils.launch(instance_type='1x_RTX4090_SECURE',
+                                              **kwargs)
+
+        assert instance_id == 'spot-pod'
+        spot_kwargs = spot.call_args.kwargs
+        assert spot_kwargs['gpu_type_id'] == 'NVIDIA GeForce RTX 4090'
+        assert spot_kwargs['bid_per_gpu'] == 0.3
+        assert spot_kwargs['min_memory_in_gb'] == 24
+        assert spot_kwargs['ports'] == '22/tcp,8080/tcp'
+
+
+class TestRegistryAuthResources:
+
+    def test_found(self, fake_rest):
+        fake_rest({
+            ('GET', '/templates'): _list_response('templates', [
+                {
+                    'id': 'other',
+                    'name': 'unrelated',
+                    'registry': None
+                },
+                {
+                    'id': 'tpl1',
+                    'name': 'c-docker-login-template',
+                    'registry': 'auth1'
+                },
+            ]),
+        })
+        assert runpod_utils.get_registry_auth_resources('c') == ('tpl1',
+                                                                 'auth1')
+
+    def test_missing(self, fake_rest):
+        fake_rest({('GET', '/templates'): _list_response('templates', [])})
+        assert runpod_utils.get_registry_auth_resources('c') == (None, None)
+
+
+class TestDeleteHelpers:
+
+    def test_remove_and_deletes_hit_v2_paths(self, fake_rest):
+        rest = fake_rest({
+            ('DELETE', '/pods/pod%201'): None,
+            ('DELETE', '/templates/tpl1'): None,
+            ('DELETE', '/registries/auth1'): None,
+        })
+        runpod_utils.remove('pod 1')
+        runpod_utils.delete_pod_template('tpl1')
+        runpod_utils.delete_register_auth('auth1')
+        assert [c[:2] for c in rest.calls] == [
+            ('DELETE', '/pods/pod%201'),
+            ('DELETE', '/templates/tpl1'),
+            ('DELETE', '/registries/auth1'),
+        ]
+
+    def test_delete_failures_only_warn(self, monkeypatch):
+
+        def _fail(method, path, json=None, params=None):
+            raise runpod.RunPodRestError('nope', status_code=409)
+
+        monkeypatch.setattr(runpod, 'rest_request', _fail)
+        runpod_utils.delete_pod_template('tpl1')
+        runpod_utils.delete_register_auth('auth1')
+
+
+class TestRegisterSshKey:
+
+    def test_adds_missing_key(self, fake_rest):
+        rest = fake_rest({
+            ('GET', '/account/ssh-keys'): {
+                'keys': ['ssh-rsa AAAA old']
+            },
+            ('PUT', '/account/ssh-keys'): None,
+        })
+        runpod_utils.register_ssh_key('ssh-ed25519 BBBB skypilot')
+        assert rest.calls[-1][:3] == ('PUT', '/account/ssh-keys', {
+            'keys': ['ssh-rsa AAAA old', 'ssh-ed25519 BBBB skypilot']
+        })
+
+    def test_skips_key_with_same_material(self, fake_rest):
+        rest = fake_rest({
+            ('GET', '/account/ssh-keys'): {
+                'keys': ['ssh-ed25519 BBBB other-label']
+            },
+        })
+        runpod_utils.register_ssh_key('ssh-ed25519 BBBB skypilot')
+        assert [c[0] for c in rest.calls] == ['GET']

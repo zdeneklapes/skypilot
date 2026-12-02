@@ -1,215 +1,93 @@
-"""RunPod library wrapper for SkyPilot."""
+"""RunPod library wrapper for SkyPilot.
+
+Pods, templates and registry credentials are managed through the RunPod REST
+API v2 (see ``sky.adaptors.runpod``). Spot pods have no v2 endpoint yet and
+still go through the GraphQL API (``sky.provision.runpod.api``).
+"""
 
 import base64
-import time
 from typing import Any, Dict, List, Optional, Tuple
-
-import requests
 
 from sky import sky_logging
 from sky.adaptors import runpod
 from sky.provision import constants as provision_constants
 from sky.provision import docker_utils
 from sky.provision.runpod.api import commands as runpod_commands
-from sky.utils import common_utils
 from sky.utils import resources_utils
 
-runpod_sdk = runpod.runpod
-
 logger = sky_logging.init_logger(__name__)
-
-_REST_API_BASE_URL = 'https://rest.runpod.io/v1'
-_REST_API_TIMEOUT_SECONDS = 120
-
-_rest_data_center_ids: Optional[set] = None
-
-
-def _rest_launchable_data_center_ids() -> Optional[set]:
-    """Data center ids accepted by the REST create-pod API, or None if unknown.
-
-    The REST enum is a strict subset of both GraphQL's dataCenters list and
-    the catalog's region/zone table. One unknown id rejects the whole create
-    request with a 400, so ids must be filtered against this list first.
-    """
-    global _rest_data_center_ids
-    if _rest_data_center_ids is not None:
-        return _rest_data_center_ids
-    try:
-        response = requests.get(f'{_REST_API_BASE_URL}/openapi.json',
-                                timeout=_REST_API_TIMEOUT_SECONDS)
-        response.raise_for_status()
-        properties = (response.json()['components']['schemas']['PodCreateInput']
-                      ['properties'])
-        _rest_data_center_ids = set(
-            properties['dataCenterIds']['items']['enum'])
-    except (requests.RequestException, KeyError, TypeError, ValueError) as e:
-        logger.warning('Could not fetch the RunPod REST data center list; '
-                       f'sending zone ids unfiltered: {e}')
-        return None
-    return _rest_data_center_ids
-
 
 def _construct_docker_login_template_name(cluster_name: str) -> str:
     """Constructs the registry auth template name."""
     return f'{cluster_name}-docker-login-template'
 
 
-def retry(func):
-    """Decorator to retry a function.
-
-    Only retries on transient errors. Does not retry on authorization errors
-    (Unauthorized, Forbidden) as these are not recoverable.
-    """
-
-    def wrapper(*args, **kwargs):
-        """Wrapper for retrying a function."""
-        cnt = 0
-        while True:
-            try:
-                return func(*args, **kwargs)
-            except runpod_sdk.error.QueryError as e:
-                error_msg = str(e).lower()
-                # Don't retry on authorization errors - these won't recover
-                auth_keywords = ['unauthorized', 'forbidden', '401', '403']
-                if any(keyword in error_msg for keyword in auth_keywords):
-                    logger.error(f'RunPod authorization error (not retrying): '
-                                 f'{common_utils.format_exception(e)}')
-                    raise
-                cnt += 1
-                if cnt >= 3:
-                    raise
-                logger.warning('Retrying for exception: '
-                               f'{common_utils.format_exception(e)}.')
-                time.sleep(1)
-
-    return wrapper
+def _construct_registry_auth_name(cluster_name: str) -> str:
+    return f'{cluster_name}-registry-auth'
 
 
-# Adapted from runpod.api.queries.pods.py::QUERY_POD.
-# Adding containerRegistryAuthId to the query.
-_QUERY_POD = """
-query myPods {
-    myself {
-        pods {
-            id
-            containerDiskInGb
-            containerRegistryAuthId
-            costPerHr
-            desiredStatus
-            dockerArgs
-            dockerId
-            env
-            gpuCount
-            imageName
-            lastStatusChange
-            machineId
-            memoryInGb
-            name
-            podType
-            port
-            ports
-            uptimeSeconds
-            vcpuCount
-            volumeInGb
-            volumeMountPath
-            runtime {
-                ports{
-                    ip
-                    isIpPublic
-                    privatePort
-                    publicPort
-                    type
-                }
-            }
-            machine {
-                gpuDisplayName
-            }
-        }
+def _list_pods() -> List[Dict[str, Any]]:
+    return runpod.rest_list('/pods', 'pods')
+
+
+def _list_templates() -> List[Dict[str, Any]]:
+    return runpod.rest_list('/templates', 'templates')
+
+
+def _parse_pod(pod: Dict[str, Any]) -> Dict[str, Any]:
+    """Converts a v2 pod object into the provisioner's instance info."""
+    info: Dict[str, Any] = {
+        'status': pod['status'],
+        'name': pod['name'],
+        'vcpu_count': None,
+        'port2endpoint': {},
     }
-}
-"""
+    compute = pod.get('gpu') or pod.get('cpu') or {}
+    info['vcpu_count'] = compute.get('vcpuCount')
 
-
-def _sky_get_pods() -> dict:
-    """List all pods with extra registry auth information.
-
-    Adapted from runpod.get_pods() to include containerRegistryAuthId.
-    """
-    raw_return = runpod_sdk.api.graphql.run_graphql_query(_QUERY_POD)
-    cleaned_return = raw_return['data']['myself']['pods']
-    return cleaned_return
-
-
-_QUERY_POD_TEMPLATE_WITH_REGISTRY_AUTH = """
-query myself {
-    myself {
-        podTemplates {
-            name
-            containerRegistryAuthId
+    if pod['status'] != 'RUNNING':
+        return info
+    # RunPod only publishes the port mappings once the pod is RUNNING, and
+    # even then the ports may take a while to be assigned.
+    runtime = pod.get('runtime') or {}
+    for port in runtime.get('ports') or []:
+        if (port.get('type') != 'tcp' or port.get('ip') is None or
+                port.get('public') is None):
+            continue
+        info['port2endpoint'][port['private']] = {
+            'host': port['ip'],
+            'port': port['public'],
         }
-    }
-}
-"""
-
-
-def _list_pod_templates_with_container_registry() -> dict:
-    """List all pod templates."""
-    raw_return = runpod_sdk.api.graphql.run_graphql_query(
-        _QUERY_POD_TEMPLATE_WITH_REGISTRY_AUTH)
-    return raw_return['data']['myself']['podTemplates']
+    ssh = (pod.get('ssh') or {}).get('direct')
+    if ssh is None and 22 in info['port2endpoint']:
+        ssh = info['port2endpoint'][22]
+    if ssh is not None:
+        info['external_ip'] = ssh['host']
+        info['ssh_port'] = ssh['port']
+    return info
 
 
 def list_instances() -> Dict[str, Dict[str, Any]]:
     """Lists instances associated with API key."""
-    runpod.ensure_api_key_configured()
-    instances = _sky_get_pods()
-
-    instance_dict: Dict[str, Dict[str, Any]] = {}
-    for instance in instances:
-        info = {}
-
-        info['status'] = instance['desiredStatus']
-        info['name'] = instance['name']
-        info['vcpu_count'] = instance.get('vcpuCount')
-        info['port2endpoint'] = {}
-
-        # Sometimes when the cluster is in the process of being created,
-        # the `port` field in the runtime is None and we need to check for it.
-        if (instance['desiredStatus'] == 'RUNNING' and
-                instance.get('runtime') and
-                instance.get('runtime').get('ports')):
-            for port in instance['runtime']['ports']:
-                if port['isIpPublic']:
-                    if port['privatePort'] == 22:
-                        info['external_ip'] = port['ip']
-                        info['ssh_port'] = port['publicPort']
-                    info['port2endpoint'][port['privatePort']] = {
-                        'host': port['ip'],
-                        'port': port['publicPort']
-                    }
-                else:
-                    info['internal_ip'] = port['ip']
-
-        instance_dict[instance['id']] = info
-
-    return instance_dict
+    return {pod['id']: _parse_pod(pod) for pod in _list_pods()}
 
 
-def delete_pod_template(template_name: str) -> None:
+def delete_pod_template(template_id: str) -> None:
     """Deletes a pod template."""
     try:
-        runpod_sdk.api.graphql.run_graphql_query(
-            f'mutation {{deleteTemplate(templateName: "{template_name}")}}')
-    except runpod_sdk.error.QueryError as e:
-        logger.warning(f'Failed to delete template {template_name}: {e} '
+        runpod.rest_request('DELETE',
+                            f'/templates/{runpod.path_segment(template_id)}')
+    except runpod.RunPodRestError as e:
+        logger.warning(f'Failed to delete template {template_id}: {e} '
                        'Please delete it manually.')
 
 
 def delete_register_auth(registry_auth_id: str) -> None:
     """Deletes a registry auth."""
     try:
-        runpod_sdk.delete_container_registry_auth(registry_auth_id)
-    except runpod_sdk.error.QueryError as e:
+        runpod.rest_request(
+            'DELETE', f'/registries/{runpod.path_segment(registry_auth_id)}')
+    except runpod.RunPodRestError as e:
         logger.warning(
             f'Failed to delete registry auth {registry_auth_id}: {e} '
             'Please delete it manually.')
@@ -229,29 +107,41 @@ def _create_template_for_docker_login(
     if docker_login_config is None:
         return image_name, None
     login_config = docker_utils.DockerLoginConfig(**docker_login_config)
-    container_registry_auth_name = f'{cluster_name}-registry-auth'
-    container_template_name = _construct_docker_login_template_name(
-        cluster_name)
-    # Compute the fully-qualified image name (e.g. ghcr.io/org/image:tag)
-    # before creating the template. Passing image_name=None caused Python to
-    # serialize None as the literal string "None" in the GraphQL mutation
-    # (imageName: "None"), which the RunPod API now rejects as invalid.
     # TODO(tian): Now we create a template and a registry auth for each cluster.
     # Consider create one for each server and reuse them. Challenges including
     # calculate the reference count and delete them when no longer needed.
     formatted_image = login_config.format_image(image_name)
-    create_auth_resp = runpod_sdk.create_container_registry_auth(
-        name=container_registry_auth_name,
-        username=login_config.username,
-        password=login_config.password,
-    )
+    create_auth_resp = runpod.rest_request(
+        'POST',
+        '/registries',
+        json={
+            'name': _construct_registry_auth_name(cluster_name),
+            'username': login_config.username,
+            'password': login_config.password,
+        })
     registry_auth_id = create_auth_resp['id']
-    create_template_resp = runpod_sdk.create_template(
-        name=container_template_name,
-        image_name=formatted_image,
-        registry_auth_id=registry_auth_id,
-    )
+    create_template_resp = runpod.rest_request(
+        'POST',
+        '/templates',
+        json={
+            'name': _construct_docker_login_template_name(cluster_name),
+            'image': formatted_image,
+            'registry': registry_auth_id,
+            'startJupyter': False,
+        })
     return formatted_image, create_template_resp['id']
+
+
+def _get_gpu_memory_gb(gpu_type: str) -> int:
+    gpu_specs = runpod.rest_request(
+        'GET', f'/catalog/gpus/{runpod.path_segment(gpu_type)}')
+    return gpu_specs['memory']
+
+
+def _parse_cpu_instance_type(instance_type: str) -> Dict[str, Any]:
+    """Splits a '<flavor>-<vcpus>-<memory>' CPU instance type."""
+    flavor, vcpu_count, _ = instance_type.rsplit('-', 2)
+    return {'id': flavor, 'vcpuCount': int(vcpu_count)}
 
 
 def launch(
@@ -281,12 +171,17 @@ def launch(
     For GPU instances, we convert the instance_type to the RunPod GPU name,
     and finds the specs for the GPU, before launching the instance.
 
+    ``zone`` is a comma-separated list of RunPod data center ids.
+
     Returns:
         instance_id: The instance ID.
     """
     sdk_version_error = runpod.get_sdk_version_error()
     if sdk_version_error is not None:
         raise RuntimeError(sdk_version_error)
+    if not preemptible and network_tier is resources_utils.NetworkTier.BEST:
+        raise ValueError('RunPod network_tier=best requires a spot pod. The '
+                         'on-demand API has no minimum bandwidth filters.')
 
     name = f'{cluster_name}-{node_type}'
 
@@ -321,209 +216,135 @@ def launch(
 
     bootstrap_cmd = (f'echo {encoded} | base64 --decode > init.sh; '
                      'bash init.sh')
-    # Spot and CPU pods are created through the GraphQL SDK, which can only
-    # pass the bootstrap as the container CMD. It then runs through the
-    # image's own ENTRYPOINT, so those images must keep a shell-compatible
-    # entrypoint. On-demand GPU pods are created through the REST API below,
-    # which overrides the entrypoint entirely.
-    docker_args = f'bash -c \'{bootstrap_cmd}\''
-
-    # Port 8081 is occupied for nginx in the base image.
-    custom_ports_str = ''
+    port_list = ['22/tcp']
     if ports is not None:
-        custom_ports_str = ''.join([f'{p}/tcp,' for p in ports])
-    # Only SSH and user-requested ports are published. The internal Ray
-    # ports (6380 GCS, 8266 dashboard) are intentionally not exposed: the
-    # dashboard binds to 127.0.0.1 and GCS speaks gRPC, so RunPod's HTTP
-    # proxy can never serve them and only showed them as perpetually
-    # "Initializing" in the console. All SkyPilot traffic uses the SSH
-    # tunnel, and multi-node Ray connects through internal IPs from
-    # get_cluster_info, so nothing consumes public mappings of those ports.
-    ports_str = f'22/tcp,{custom_ports_str}'.rstrip(',')
-
-    image_name_formatted, template_id = _create_template_for_docker_login(
-        cluster_name, image_name, docker_login_config)
-
-    params = {
-        'name': name,
-        'image_name': image_name_formatted,
-        'container_disk_in_gb': disk_size,
-        'country_code': region,
-        'data_center_id': zone,
-        'ports': ports_str,
-        'support_public_ip': True,
-        'docker_args': docker_args,
-        'template_id': template_id,
-    }
-
-    if network_tier is resources_utils.NetworkTier.BEST:
-        minimum_bandwidth = (
-            provision_constants.MARKETPLACE_BEST_NETWORK_MIN_BANDWIDTH_MBPS)
-        params['min_download'] = minimum_bandwidth
-        params['min_upload'] = minimum_bandwidth
-
-    # Optional network volume mount.
-    if volume_mount_path is not None:
-        params['volume_mount_path'] = volume_mount_path
-    if network_volume_id is not None:
-        params['network_volume_id'] = network_volume_id
+        port_list.extend(f'{p}/tcp' for p in ports)
 
     # GPU instance types start with f'{gpu_count}x',
     # CPU instance types start with 'cpu'.
     is_cpu_instance = instance_type.startswith('cpu')
-    if is_cpu_instance:
-        # RunPod CPU instances can be uniquely identified by the instance_id.
-        params.update({
-            'instance_id': instance_type,
-        })
-    else:
-        gpu_type = runpod.GPU_NAME_MAP[instance_type.split('_')[1]]
-        gpu_quantity = int(instance_type.split('_')[0].replace('x', ''))
-        cloud_type = instance_type.split('_')[2]
-        gpu_specs = runpod_sdk.get_gpu(gpu_type)
-        params.update({
-            'gpu_type_id': gpu_type,
-            'cloud_type': cloud_type,
-            'min_vcpu_count': 4 * gpu_quantity,
-            'min_memory_in_gb': gpu_specs['memoryInGb'] * gpu_quantity,
-            'gpu_count': gpu_quantity,
-        })
-
-    if preemptible is None or not preemptible:
-        if is_cpu_instance:
-            new_instance = runpod_sdk.create_pod(**params)
-        else:
-            new_instance = _create_pod_via_rest(
-                _rest_pod_create_params(params, bootstrap_cmd))
-    else:
-        gpu_type_id = params.get('gpu_type_id')
-        gpu_count = params.get('gpu_count')
-        data_center_id = params.get('data_center_id')
-        requested_cloud_type = params.get('cloud_type')
-        if (not is_cpu_instance and isinstance(gpu_type_id, str) and
-                isinstance(gpu_count, int) and
-                isinstance(data_center_id, str) and
-                isinstance(requested_cloud_type, str)):
+    if is_cpu_instance and preemptible:
+        raise ValueError('RunPod does not support spot CPU instances.')
+    zone_ids = zone.split(',') if zone else []
+    if not zone_ids and region:
+        from sky.catalog.data_fetchers import fetch_runpod  # pylint: disable=import-outside-toplevel
+        zone_ids = fetch_runpod.get_launchable_region_zones().get(region, [])
+        if not zone_ids:
+            raise ValueError(f'No RunPod data centers in region {region!r}.')
+    if not is_cpu_instance:
+        count, accelerator, cloud_type = instance_type.split('_')
+        gpu_type = runpod.GPU_NAME_MAP[accelerator]
+        gpu_quantity = int(count.removesuffix('x'))
+        if cloud_type not in ('SECURE', 'COMMUNITY'):
+            raise ValueError(f'Unsupported RunPod cloud type {cloud_type!r}; '
+                             'expected SECURE or COMMUNITY.')
+        if zone_ids:
             available = runpod.get_live_gpu_data_center_ids(
-                gpu_type_id,
-                gpu_count,
-                requested_cloud_type, [region],
+                gpu_type, gpu_quantity, cloud_type, [region] if region else None,
                 force_refresh=True)
-            if (available is not None and data_center_id not in available):
-                raise RuntimeError(
-                    f'No {gpu_type_id} capacity currently reported in data '
-                    f'center {data_center_id}.')
+            if available is not None:
+                zone_ids = [zone_id for zone_id in zone_ids
+                            if zone_id in available]
+                if not zone_ids:
+                    raise RuntimeError(
+                        f'No {gpu_type} capacity currently reported in '
+                        f'data center(s) {zone or region}.')
+        gpu_memory_gb = _get_gpu_memory_gb(gpu_type)
+
+    image_name_formatted, template_id = _create_template_for_docker_login(
+        cluster_name, image_name, docker_login_config)
+
+    if preemptible:
+        runpod.ensure_api_key_configured()
+        docker_args = f"bash -c '{bootstrap_cmd}'"
+        spot_options: Dict[str, Any] = {}
+        if network_tier is resources_utils.NetworkTier.BEST:
+            bandwidth = (
+                provision_constants.MARKETPLACE_BEST_NETWORK_MIN_BANDWIDTH_MBPS
+            )
+            spot_options.update(min_download=bandwidth, min_upload=bandwidth)
         new_instance = runpod_commands.create_spot_pod(
+            name=name,
+            image_name=image_name_formatted,
+            gpu_type_id=gpu_type,
             bid_per_gpu=bid_per_gpu,
-            **params,  # type: ignore[arg-type]
+            cloud_type=cloud_type,
+            gpu_count=gpu_quantity,
+            min_vcpu_count=4 * gpu_quantity,
+            min_memory_in_gb=gpu_memory_gb * gpu_quantity,
+            container_disk_in_gb=disk_size,
+            country_code=region,
+            data_center_id=zone_ids[0] if zone_ids else None,
+            ports=','.join(port_list),
+            docker_args=docker_args,
+            template_id=template_id,
+            network_volume_id=network_volume_id,
+            volume_mount_path=(volume_mount_path if volume_mount_path
+                               is not None else '/runpod-volume'),
+            **spot_options,
         )
+        return new_instance['id']
 
-    return new_instance['id']
-
-
-def _rest_pod_create_params(params: Dict[str, Any],
-                            bootstrap_cmd: str) -> Dict[str, Any]:
-    """Translate SDK create_pod kwargs into REST PodCreateInput fields.
-
-    Only the REST API can override the image ENTRYPOINT via
-    dockerEntrypoint/dockerStartCmd. The GraphQL API used by the runpod SDK
-    passes dockerArgs through the image's own ENTRYPOINT, which breaks any
-    image whose entrypoint is not a shell (e.g. a CLI entrypoint would
-    receive `bash -c ...` as its arguments). Every other SkyPilot
-    provisioner already bypasses image entrypoints; see
-    `--entrypoint=/bin/bash` in sky/provision/docker_utils.py.
-    """
-    zone = params.get('data_center_id')
-    region = params.get('country_code')
-    gpu_count = params['gpu_count']
-    rest_params: Dict[str, Any] = {
-        'name': params['name'],
-        'imageName': params['image_name'],
-        'containerDiskInGb': params['container_disk_in_gb'],
-        'ports': [port for port in params['ports'].split(',') if port],
-        'supportPublicIp': params['support_public_ip'],
-        'computeType': 'GPU',
-        'cloudType': params['cloud_type'],
-        'gpuTypeIds': [params['gpu_type_id']],
-        'gpuCount': gpu_count,
-        'minVCPUPerGPU': int(params['min_vcpu_count'] // gpu_count),
-        'minRAMPerGPU': int(params['min_memory_in_gb'] // gpu_count),
-        'dockerEntrypoint': ['bash', '-c'],
-        'dockerStartCmd': [bootstrap_cmd],
+    body: Dict[str, Any] = {
+        'name': name,
+        'image': image_name_formatted,
+        'disk': disk_size,
+        'ports': port_list,
+        'entrypoint': ['bash', '-c'],
+        'cmd': [bootstrap_cmd],
+        'startSsh': True,
     }
-    if zone:
-        zone_ids = zone.split(',')
-        launchable = _rest_launchable_data_center_ids()
-        if launchable is not None:
-            supported_zone_ids = [z for z in zone_ids if z in launchable]
-            dropped = sorted(set(zone_ids) - set(supported_zone_ids))
-            if dropped:
-                logger.debug('Dropping data center ids the RunPod REST API '
-                             f'does not accept: {", ".join(dropped)}')
-            if not supported_zone_ids:
-                raise RuntimeError(
-                    'RunPod REST API does not support launching in any of '
-                    f'the requested data centers ({zone}).')
-            zone_ids = supported_zone_ids
-        available = runpod.get_live_gpu_data_center_ids(
-            params['gpu_type_id'],
-            gpu_count,
-            params['cloud_type'], [region] if region else None,
-            force_refresh=True)
-        if available is not None:
-            stocked_zone_ids = [z for z in zone_ids if z in available]
-            if not stocked_zone_ids:
-                raise RuntimeError(
-                    f'No {params["gpu_type_id"]} capacity currently '
-                    f'reported in data center(s) {",".join(zone_ids)}.')
-            zone_ids = stocked_zone_ids
-        rest_params['dataCenterIds'] = zone_ids
-    elif region:
-        rest_params['countryCodes'] = [region]
-    if params.get('template_id'):
-        rest_params['templateId'] = params['template_id']
-    if params.get('min_download'):
-        rest_params['minDownloadMbps'] = params['min_download']
-    if params.get('min_upload'):
-        rest_params['minUploadMbps'] = params['min_upload']
-    if params.get('network_volume_id'):
-        rest_params['networkVolumeId'] = params['network_volume_id']
-    if params.get('volume_mount_path'):
-        rest_params['volumeMountPath'] = params['volume_mount_path']
-    return rest_params
-
-
-def _create_pod_via_rest(create_params: Dict[str, Any]) -> Dict[str, Any]:
-    """Create an on-demand pod through RunPod's REST API."""
-    runpod.ensure_api_key_configured()
-    api_key = getattr(runpod_sdk, 'api_key', None)
-    response = requests.post(
-        f'{_REST_API_BASE_URL}/pods',
-        headers={'Authorization': f'Bearer {api_key}'},
-        json=create_params,
-        timeout=_REST_API_TIMEOUT_SECONDS,
-    )
-    if not response.ok:
-        raise RuntimeError('RunPod REST pod creation failed with status '
-                           f'{response.status_code}.')
-    return response.json()
+    if template_id is not None:
+        body['templateId'] = template_id
+    if zone_ids:
+        body['dataCenterIds'] = zone_ids
+    if network_volume_id is not None:
+        if volume_mount_path is None:
+            raise ValueError('volume_mount_path is required when mounting a '
+                             'RunPod network volume.')
+        body['mounts'] = {
+            'network': [{
+                'volumeId': network_volume_id,
+                'path': volume_mount_path,
+            }]
+        }
+    if is_cpu_instance:
+        body['cpu'] = _parse_cpu_instance_type(instance_type)
+    else:
+        body['gpu'] = {
+            'id': gpu_type,
+            'count': gpu_quantity,
+            'minVcpuCountPerGpu': 4,
+            'minRamPerGpu': gpu_memory_gb,
+        }
+        body['cloud'] = cloud_type
+    new_instance = runpod.rest_request('POST', '/pods', json=body)
+    return new_instance['id']
 
 
 def get_registry_auth_resources(
         cluster_name: str) -> Tuple[Optional[str], Optional[str]]:
-    """Gets the registry auth resources."""
-    container_registry_auth_name = _construct_docker_login_template_name(
-        cluster_name)
-    for template in _list_pod_templates_with_container_registry():
-        if template['name'] == container_registry_auth_name:
-            return container_registry_auth_name, template[
-                'containerRegistryAuthId']
+    """Gets the docker login template and registry auth of a cluster.
+
+    Returns:
+        (template_id, registry_auth_id), both None if the cluster has no
+        docker login template.
+    """
+    template_name = _construct_docker_login_template_name(cluster_name)
+    for template in _list_templates():
+        if template['name'] == template_name:
+            return template['id'], template.get('registry')
     return None, None
 
 
 def remove(instance_id: str) -> None:
     """Terminates the given instance."""
-    runpod_sdk.terminate_pod(instance_id)
+    try:
+        runpod.rest_request('DELETE',
+                            f'/pods/{runpod.path_segment(instance_id)}')
+    except runpod.RunPodRestError as e:
+        if e.status_code != 404:
+            raise
 
 
 def get_ssh_ports(cluster_name) -> List[int]:
@@ -542,3 +363,20 @@ def get_ssh_ports(cluster_name) -> List[int]:
         f'Could not find any instances for cluster {cluster_name}.')
 
     return ssh_ports
+
+
+def register_ssh_key(public_key: str) -> None:
+    """Adds a public key to the account's SSH keys, unless already present.
+
+    Keys are compared on type and material only, so a re-labeled copy of a
+    registered key is not added twice.
+    """
+    resp = runpod.rest_request('GET', '/account/ssh-keys')
+    current_keys: List[str] = list(resp.get('keys') or [])
+    new_material = public_key.split()[:2]
+    for key in current_keys:
+        if key.split()[:2] == new_material:
+            return
+    runpod.rest_request('PUT',
+                        '/account/ssh-keys',
+                        json={'keys': current_keys + [public_key]})
